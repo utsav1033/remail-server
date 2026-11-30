@@ -6,26 +6,29 @@ A minimal mail server in async Rust: **SMTP** to receive mail for local users an
 **IMAP** to read it (log in, select INBOX, list and fetch). The goal is to show the
 core of a Rust mail server, with a focus on what was asked in the interview: lots of
 concurrent IMAP connections, a mix of 100 KB mails and 5 MB images, and low memory
-per connection. Out of scope on purpose: TLS, SMTP AUTH, outbound delivery,
-SPF/DKIM/DMARC, flags/folders/SEARCH/IDLE, persistence.
+per connection. Small mails live in RAM; big ones are streamed to disk in 64 KB chunks.
+Out of scope on purpose: TLS, SMTP AUTH, outbound delivery, SPF/DKIM/DMARC,
+flags/folders/SEARCH/IDLE, and durability (the disk is overflow space, not a database:
+mail does not survive a restart).
 
 ## 2. Architecture
 
 ```
             ┌────────────── tokio runtime (one worker thread per core) ──────────────┐
-SMTP :2525 ─┤ accept loop ─► task per connection ─► deliver(recipients, Bytes) ─┐   │
+SMTP :2525 ─┤ accept loop ─► task per connection ─► Spool ─► deliver(Body) ────┐   │
             │                                                                   ▼   │
-            │                       MailStore (trait)  ─  MemoryStore:              │
-            │                       HashMap<user, RwLock<Mailbox{Vec<Message>}>>    │
+            │   MailStore (trait): index in RAM, HashMap<user, RwLock<Mailbox>>     │
+            │   Body: ≤128 KB → RAM (Bytes) | >128 KB → spool file (64 KB chunks)   │
             │                                                                   │   │
-IMAP :1143 ─┤ accept loop ─► task per connection ─► fetch() → Bytes handles ◄───┘   │
+IMAP :1143 ─┤ accept loop ─► task per connection ─► fetch() → Body.write_to ◄───┘   │
             └────────────────────────────────────────────────────────────────────────┘
 ```
 
 `net.rs` holds the shared plumbing: the accept loop and a line reader. `smtp/` and `imap/`
 each have a pure parser (unit-tested) and a session state machine. They are generic over
 the stream type, so tests run them over in-memory pipes. Storage sits behind
-`trait MailStore`, so a disk-backed store can replace it without touching protocol code.
+`trait MailStore`; message bytes sit behind `Body`, so the protocol code doesn't know
+or care whether a message is in RAM or on disk.
 
 ## 3. Concurrency model
 
@@ -46,53 +49,61 @@ the stream type, so tests run them over in-memory pipes. Storage sits behind
 
 ## 4. Memory choices
 
-- **A message is stored once, as `Bytes`** (an immutable, reference-counted buffer).
-  Delivering to N recipients or serving N readers clones a pointer, not 5 MB.
-  FETCH writes the literal header, then writes **straight from the shared buffer to the
-  socket**: no per-reader copy, and `BODY[HEADER]` is a sub-slice of the same buffer.
-- **SMTP DATA** is pre-allocated from the client's `SIZE=` hint (capped), and
-  `shrink_to_fit` runs before freezing, so a 5 MB mail doesn't permanently sit in an 8 MB
-  allocation. Measured overhead: 603 MB of memory for 598 MB of mail.
-- **Idle IMAP connections are lean.** A 256-byte read buffer (commands are tiny); line
-  and response buffers are freed after every command; no `BufWriter` (that would be
-  8 KB × 100k = 800 MB); no stream `split()` (it allocates an `Arc`). The state holds
-  only the user name and the `EXISTS` count.
+- **Small mail in RAM, big mail on disk** (threshold configurable, default 128 KB). Receiving:
+  a message is collected in RAM until it passes 128 KB, then written to a spool file in
+  64 KB chunks, so **a message being received never holds more than ~128 KB of RAM**,
+  whether it's 200 KB or 10 MB. Sending: disk bodies go out in 64 KB chunks; at most
+  2,048 disk streams run at once (a fixed **128 MB budget**), and extra readers wait.
+- **Stored once, shared by reference.** RAM bodies are `Bytes`, disk bodies an
+  `Arc<file>`; delivering to N recipients or serving N readers copies a pointer, not
+  the message. RAM bodies are written straight from the shared buffer to the socket.
+- **Spool files are created already deleted** (`O_TMPFILE`): the kernel frees the
+  space when the last reference is dropped or the process exits. No cleanup code, and no
+  orphaned files after a crash.
+- **Idle IMAP connections are lean.** 256-byte read buffer; line and response buffers
+  freed after every command; no `BufWriter` (8 KB × 100k = 800 MB); no stream `split()`.
 
-## 5. Throughput and memory: measured
+## 5. Throughput, latency and memory: measured
 
-On a 4-vCPU sandbox (server and load generator on the same machine), 1,000 users,
-100 KB text each plus a 5 MB image for 10% of users. 10% of connections fetch an image:
+4-vCPU sandbox, load generator on the same machine (so these are conservative).
+1,000 users, 100 KB text each + a 5 MB image for 10%; 10% of connections fetch an image.
 
-| measure                                           | result                          |
-|---------------------------------------------------|---------------------------------|
-| server memory per idle IMAP connection            | **2.55 KB** (RSS, 19k conns)    |
-| host memory per connection (server + kernel, both socket ends) | 4.7 KB             |
-| connection rate (connect + LOGIN + SELECT + FETCH) | ~6,500/s                       |
-| FETCH throughput while ramping                    | ~3.8 GB/s                       |
-| SMTP ingest                                       | ~400 MB/s                       |
+| measure                                             | result                                 |
+|-----------------------------------------------------|----------------------------------------|
+| server memory per idle IMAP connection              | **2.5–3.1 KB**                         |
+| one user, idle server: login + select + fetch 100 KB | **0.3–0.4 ms**                        |
+| one user, idle server: fetch a 5 MB image from disk | **6–8 ms**                             |
+| under load (1,000 in flight): p50 / p99             | 50–90 ms / 0.6–1.5 s                   |
+| new connections (connect + LOGIN + SELECT + FETCH)  | 4,700–7,400 / s                        |
+| FETCH throughput: all in RAM / RAM+disk / all disk  | 4.3 / 2.8–3.6 / 2.4 GB/s               |
+| SMTP ingest                                         | 430–700 MB/s (~5,000 × 100 KB mails/s) |
+| RAM used to store 598 MB of mail (RAM+disk mode)    | 106 MB (images on disk)                |
 
-Two measured tweaks got there: 3.47 KB → 2.99 KB (free line and response buffers while
-idle) → 2.55 KB (256-byte read buffer instead of 512).
+**Cost of chunking and parsing.** Streaming from disk costs ~3× the CPU per byte of
+streaming from RAM (~1 vs ~0.35 CPU-seconds per GB): one extra copy (page cache → our
+64 KB chunk) plus a hop to Tokio's blocking pool per chunk. RAM cost is fixed: 64 KB per
+active stream, capped at 128 MB. Parsing: profiling showed byte-by-byte line scanning was
+60% of ingest CPU; switching to SIMD `memchr` halved ingest instructions (132M → 66M per
+10 MB, ~6.6 instructions per byte). What remains is per-line async and timer overhead.
 
-**Projection for 100k on the 16 vCPU / 32 GB VM:** about 255 MB of server memory for
-connection state plus roughly 100–300 MB of kernel socket state: well under 1 GB besides
-the stored mail itself. Idle connections cost no CPU (epoll only wakes active ones).
+**Projection for 100k on the 16 vCPU / 32 GB VM:** ~0.3 GB for connection state,
+~0.4 GB kernel socket state, ≤128 MB of disk-stream chunks, plus whatever mail is kept in
+RAM: **~1–1.5 GB** for 100k connections. Unique mail per user (90k × 100 KB + 10k × 5 MB)
+= 9 GB in RAM + 50 GB on disk: fits the VM (32 GB RAM, 100 GB disk).
 
 **Bottlenecks, in order:**
-1. **Copying bytes into the kernel.** Every FETCH `write()` copies from our buffer into
-   the socket buffer. That is where the CPU goes, not locks.
-2. **Kernel send buffers for big fetches (the 5 MB / 10% case).** Each socket can queue up
-   to `tcp_wmem` max (4 MB by default). 10k clients pulling 5 MB images at once could pin
-   gigabytes of *kernel* memory, invisible in our RSS. Mitigations: a semaphore capping
-   concurrent large literals, a smaller `SO_SNDBUF` for big transfers, or `sendfile` from disk.
-3. **RAM as the store.** Fine for the demo. With unique 5 MB images per user,
-   10k × 5 MB = 50 GB doesn't fit in 32 GB. That is why production needs disk + page cache.
+1. **Network.** Loopback runs at GB/s; a real 2 Gbps NIC is 250 MB/s, i.e. ~2,500
+   × 100 KB fetches/s. On the VM the NIC saturates long before CPU or RAM.
+2. **Copying bytes** (RAM → socket, disk → chunk → socket). `sendfile` would remove a copy.
+3. **Kernel send buffers** for big fetches: each socket can queue up to `tcp_wmem` max
+   (4 MB). The 2,048-stream cap bounds ours; `SO_SNDBUF` tuning bounds the kernel's.
 4. Lock contention is unlikely: locks are per mailbox and held for nanoseconds.
 
 ## 6. Next steps
 
-- **Persistence:** Maildir or an append-only file per mailbox, with `sendfile`/`mmap`
-  for zero-copy FETCH from the page cache; flags and UIDs persisted (then drop READ-ONLY).
+- **Durability:** named spool files + an on-disk index (Maildir or append-only log),
+  fsync on delivery, recovery on startup; flags persisted (then drop READ-ONLY).
+- **Zero-copy disk FETCH** with `sendfile`, and `io_uring` instead of the blocking pool.
 - **TLS (STARTTLS / implicit) via rustls, SMTP AUTH, hashed passwords** (argon2),
   login rate-limiting.
 - **Outbound delivery** with a durable retry queue; SPF/DKIM/DMARC checks on inbound mail.

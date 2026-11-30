@@ -9,13 +9,13 @@ use std::io::Write as _;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use bytes::Bytes;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tracing::debug;
 
 use super::command::{self, Command};
 use crate::Shared;
 use crate::net::{self, LineError, trim_crlf};
+use crate::store::{Body, Spool};
 
 /// SMTP sessions are short-lived and may stream megabytes of DATA, so a
 /// larger read buffer means fewer syscalls. (IMAP uses a much smaller one.)
@@ -195,20 +195,23 @@ fn rcpt(state: &mut State, address: &str, shared: &Shared, out: &mut Vec<u8>) {
 
 /// Reads the message body after `354` up to the lone `.` line.
 /// Returns `None` if it exceeds the size limit.
+///
+/// Memory per message being received: the whole message while it is under
+/// `memory_threshold` (128 KB), and one 64 KB chunk after that, however big
+/// the message gets. See `store::Spool`.
 async fn read_data<S>(
     conn: &mut BufReader<S>,
     line: &mut Vec<u8>,
     size_hint: usize,
     shared: &Shared,
-) -> Result<Option<Bytes>, LineError>
+) -> Result<Option<Body>, LineError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let config = &shared.config;
-    // If the client announced SIZE=, allocate once up front instead of
-    // growing (and copying) the buffer repeatedly. Capped, since the hint
-    // comes from the client and can't be trusted.
-    let mut body = Vec::with_capacity(size_hint.min(config.max_message_size));
+    // The size hint comes from the client, so it's capped before use.
+    let size_hint = size_hint.min(config.max_message_size);
+    let mut spool = Spool::new(&config.spool_dir, config.memory_threshold, size_hint);
     loop {
         net::read_line(conn, line, config.max_line_len, config.smtp_timeout()).await?;
         if trim_crlf(line) == b"." {
@@ -217,16 +220,12 @@ where
         // Dot-unstuffing (RFC 5321 4.5.2): the client doubled any leading
         // dot so a "." line inside the message isn't taken as the end.
         let content = line.strip_prefix(b".").unwrap_or(line);
-        if body.len() + content.len() > config.max_message_size {
-            return Ok(None);
+        if spool.len() + content.len() as u64 > config.max_message_size as u64 {
+            return Ok(None); // dropping the spool deletes any partial file
         }
-        body.extend_from_slice(content);
+        spool.push_line(content).await?;
     }
-    // Vec growth doubles capacity, so a 5 MB message may sit in an 8 MB
-    // allocation. The message will live for a long time, so give the
-    // slack back before freezing it into an immutable, shareable `Bytes`.
-    body.shrink_to_fit();
-    Ok(Some(Bytes::from(body)))
+    Ok(Some(spool.finish().await?))
 }
 
 async fn send<S>(conn: &mut BufReader<S>, bytes: &[u8]) -> anyhow::Result<()>
@@ -290,7 +289,10 @@ mod tests {
             .store
             .fetch("utsav", 1..=1, Addressing::Sequence, &mut out)
             .unwrap();
-        assert_eq!(&out[0].1.data[..], b"Subject: hi\r\n\r\nhello\r\n");
+        assert_eq!(
+            &out[0].1.body.as_memory().unwrap()[..],
+            b"Subject: hi\r\n\r\nhello\r\n"
+        );
     }
 
     #[tokio::test]
@@ -306,7 +308,10 @@ mod tests {
             .store
             .fetch("utsav", 1..=1, Addressing::Sequence, &mut out)
             .unwrap();
-        assert_eq!(&out[0].1.data[..], b".leading dot\r\n..\r\n");
+        assert_eq!(
+            &out[0].1.body.as_memory().unwrap()[..],
+            b".leading dot\r\n..\r\n"
+        );
     }
 
     #[tokio::test]

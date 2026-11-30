@@ -149,8 +149,9 @@ async fn main() -> anyhow::Result<()> {
         before_seed.get("rss_bytes") / MIB
     );
     println!(
-        "  after seeding    {:>9.1} MB   (stored mail)",
-        after_seed.get("rss_bytes") / MIB
+        "  after seeding    {:>9.1} MB   (mail kept in RAM; {:.1} MB more spooled on disk)",
+        after_seed.get("rss_bytes") / MIB,
+        after_seed.get("spooled_bytes") / MIB
     );
     println!(
         "  {:>6} conns     {:>9.1} MB   (+{:.1} MB = {:.2} KB per connection)",

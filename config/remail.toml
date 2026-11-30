@@ -14,6 +14,10 @@ smtp_timeout_secs = 60
 imap_idle_timeout_secs = 1800  # RFC 3501 minimum: 30 minutes
 imap_read_buffer = 256         # bytes per IMAP connection
 
+memory_threshold = 131072      # mails up to 128 KB stay in RAM; bigger go to disk (0 = all on disk)
+spool_dir = "/tmp"             # where big mails are spooled (files vanish on exit)
+max_disk_streams = 2048        # concurrent disk->socket streams (x 64 KB = RAM budget)
+
 enable_xstats = false
 demo_users = 0
 

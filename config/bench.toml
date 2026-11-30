@@ -8,8 +8,9 @@ imap_max_connections = 150000
 smtp_max_connections = 1024
 max_message_size = 10485760   # 10 MB: room for 5 MB images
 
-# Creates user0..user999 (password "password"), each with an INBOX.
-demo_users = 1000
+# Creates user0..user99999 (password "password"), each with an INBOX.
+# (~15 MB of RAM for 100k empty mailboxes.) The bench uses --users of them.
+demo_users = 100000
 # Non-standard XSTATS command: lets the bench read server memory.
 enable_xstats = true
 

@@ -38,6 +38,8 @@ pub struct Shared {
     pub store: Box<dyn MailStore>,
     pub smtp_slots: Arc<Semaphore>,
     pub imap_slots: Arc<Semaphore>,
+    /// Caps concurrent disk-to-socket streams (see `Config::max_disk_streams`).
+    pub disk_streams: Semaphore,
     /// Count of accepted messages; also used as the SMTP queue id.
     pub messages_received: AtomicU64,
 }
@@ -49,6 +51,7 @@ impl Shared {
         Self {
             smtp_slots: Arc::new(Semaphore::new(config.smtp_max_connections)),
             imap_slots: Arc::new(Semaphore::new(config.imap_max_connections)),
+            disk_streams: Semaphore::new(config.max_disk_streams),
             accounts,
             store: Box::new(store),
             messages_received: AtomicU64::new(0),

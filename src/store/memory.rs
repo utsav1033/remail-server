@@ -1,4 +1,5 @@
-//! In-memory store: one `RwLock` per mailbox.
+//! In-memory mailbox index: one `RwLock` per mailbox. (Big message bodies
+//! live on disk; the index only holds a handle to them.)
 //!
 //! Locking design:
 //! - The set of mailboxes is fixed at startup (users come from config), so
@@ -15,9 +16,7 @@ use std::ops::RangeInclusive;
 use std::sync::{PoisonError, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use bytes::Bytes;
-
-use super::{Addressing, MailStore, MailboxStatus, Message, StoreError};
+use super::{Addressing, Body, MailStore, MailboxStatus, Message, StoreError};
 
 #[derive(Debug)]
 struct Mailbox {
@@ -69,7 +68,7 @@ impl MailStore for MemoryStore {
         self.mailboxes.contains_key(user)
     }
 
-    fn deliver(&self, recipients: &[String], data: Bytes) -> Result<(), StoreError> {
+    fn deliver(&self, recipients: &[String], body: Body) -> Result<(), StoreError> {
         // Check all recipients first so delivery is all-or-nothing.
         for user in recipients {
             self.mailbox(user)?;
@@ -86,7 +85,7 @@ impl MailStore for MemoryStore {
             mailbox.next_uid += 1;
             mailbox.messages.push(Message {
                 uid,
-                data: data.clone(), // refcount bump, not a copy
+                body: body.clone(), // refcount bump, not a copy
             });
         }
         Ok(())
@@ -143,6 +142,7 @@ impl MailStore for MemoryStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bytes::Bytes;
 
     fn store() -> MemoryStore {
         MemoryStore::new(["alice", "bob"])
@@ -152,10 +152,10 @@ mod tests {
     fn deliver_assigns_increasing_uids() {
         let store = store();
         store
-            .deliver(&["alice".into()], Bytes::from_static(b"one"))
+            .deliver(&["alice".into()], Bytes::from_static(b"one").into())
             .unwrap();
         store
-            .deliver(&["alice".into()], Bytes::from_static(b"two"))
+            .deliver(&["alice".into()], Bytes::from_static(b"two").into())
             .unwrap();
 
         let status = store.status("alice").unwrap();
@@ -168,7 +168,7 @@ mod tests {
         let store = store();
         let data = Bytes::from(vec![b'x'; 100 * 1024]);
         store
-            .deliver(&["alice".into(), "bob".into()], data.clone())
+            .deliver(&["alice".into(), "bob".into()], data.clone().into())
             .unwrap();
 
         let mut out = Vec::new();
@@ -179,8 +179,8 @@ mod tests {
             .fetch("bob", 1..=1, Addressing::Sequence, &mut out)
             .unwrap();
         // Same pointer = same allocation: zero copies across mailboxes.
-        assert_eq!(out[0].1.data.as_ptr(), data.as_ptr());
-        assert_eq!(out[1].1.data.as_ptr(), data.as_ptr());
+        assert_eq!(out[0].1.body.as_memory().unwrap().as_ptr(), data.as_ptr());
+        assert_eq!(out[1].1.body.as_memory().unwrap().as_ptr(), data.as_ptr());
     }
 
     #[test]
@@ -188,7 +188,7 @@ mod tests {
         let store = store();
         for body in [&b"a"[..], b"b", b"c"] {
             store
-                .deliver(&["bob".into()], Bytes::copy_from_slice(body))
+                .deliver(&["bob".into()], Bytes::copy_from_slice(body).into())
                 .unwrap();
         }
         let mut out = Vec::new();
@@ -202,7 +202,7 @@ mod tests {
             .fetch("bob", 3..=3, Addressing::Uid, &mut out)
             .unwrap();
         assert_eq!(out.len(), 1);
-        assert_eq!(&out[0].1.data[..], b"c");
+        assert_eq!(&out[0].1.body.as_memory().unwrap()[..], b"c");
 
         out.clear();
         store
@@ -214,7 +214,7 @@ mod tests {
     #[test]
     fn unknown_mailbox_is_an_error_and_delivery_is_all_or_nothing() {
         let store = store();
-        let err = store.deliver(&["alice".into(), "nobody".into()], Bytes::new());
+        let err = store.deliver(&["alice".into(), "nobody".into()], Bytes::new().into());
         assert_eq!(err, Err(StoreError::NoSuchMailbox("nobody".into())));
         assert_eq!(store.status("alice").unwrap().exists, 0);
     }

@@ -117,7 +117,9 @@ where
         if available.is_empty() {
             return Err(LineError::Closed);
         }
-        let (chunk, found_newline) = match available.iter().position(|&b| b == b'\n') {
+        // `memchr` checks 16-32 bytes per CPU instruction (SIMD) instead of one
+        // at a time. Profiling showed this search was ~60% of SMTP ingest CPU.
+        let (chunk, found_newline) = match memchr::memchr(b'\n', available) {
             Some(i) => (&available[..=i], true),
             None => (available, false),
         };

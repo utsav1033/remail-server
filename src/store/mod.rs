@@ -1,24 +1,26 @@
 //! Mail storage behind a trait, so the protocol code doesn't care where
-//! messages live (memory today; Maildir/object storage later).
+//! messages live.
+//!
+//! The mailbox index (which messages each user has) is in RAM. Message bodies
+//! are in RAM when small and in spool files on disk when big (see `body.rs`).
 
+mod body;
 mod memory;
 
 use std::ops::RangeInclusive;
 
-use bytes::Bytes;
-
+pub use body::{Body, CHUNK_SIZE, SPOOLED_BYTES, Spool};
 pub use memory::MemoryStore;
 
-/// One stored message.
+/// One stored message: its UID plus a handle to its bytes.
 ///
-/// `data` is the raw RFC 5322 message. `Bytes` is a reference-counted,
-/// immutable byte buffer: cloning it bumps a counter instead of copying the
-/// bytes. One message delivered to 100 mailboxes and fetched by 10,000
-/// connections still lives in memory exactly once.
+/// `Body` is reference-counted: cloning it bumps a counter instead of copying
+/// the message. One message delivered to 100 mailboxes and fetched by 10,000
+/// connections is still stored exactly once.
 #[derive(Debug, Clone)]
 pub struct Message {
     pub uid: u32,
-    pub data: Bytes,
+    pub body: Body,
 }
 
 /// What `SELECT` needs to report.
@@ -47,15 +49,15 @@ pub enum StoreError {
 /// `Send + Sync` because one store is shared by every connection task
 /// (behind an `Arc`) across Tokio's worker threads.
 ///
-/// The methods are synchronous on purpose: the in-memory store never
-/// waits, so making them `async` would only add overhead. A disk-backed
-/// store would make these async (or run them on `spawn_blocking`).
+/// The methods are synchronous on purpose: they only touch the in-RAM index
+/// and never wait. Disk I/O for big bodies happens outside the store, while
+/// receiving (`Spool`) and sending (`Body::write_to`), without holding any lock.
 pub trait MailStore: Send + Sync {
     fn has_mailbox(&self, user: &str) -> bool;
 
     /// Appends the same message to every recipient's INBOX.
-    /// Each mailbox gets a cheap `Bytes` clone, not a copy.
-    fn deliver(&self, recipients: &[String], data: Bytes) -> Result<(), StoreError>;
+    /// Each mailbox gets a cheap `Body` clone, not a copy.
+    fn deliver(&self, recipients: &[String], body: Body) -> Result<(), StoreError>;
 
     fn status(&self, user: &str) -> Result<MailboxStatus, StoreError>;
 

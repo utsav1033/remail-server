@@ -20,7 +20,7 @@ use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use super::command::{self, Command, FetchItem, Part};
 use super::sequence::SequenceSet;
 use crate::net::{self, LineError, trim_crlf};
-use crate::store::{Addressing, Message};
+use crate::store::{Addressing, Message, SPOOLED_BYTES};
 use crate::{Shared, stats};
 
 enum State {
@@ -252,7 +252,7 @@ where
         };
 
         // 1. Collect matching messages. The store holds its lock only
-        //    while copying (seq, uid, Bytes) handles: refcount bumps, no data.
+        //    while copying (seq, uid, Body) handles: refcount bumps, no data.
         let mut fetched: Vec<(u32, Message)> = Vec::new();
         for range in set.resolve(largest) {
             self.shared.store.fetch(user, range, by, &mut fetched)?;
@@ -260,9 +260,9 @@ where
         // Hide messages that arrived after the client's last EXISTS.
         fetched.retain(|(seq, _)| *seq <= exists);
 
-        // 2. Write responses with no lock held. Message bytes go straight
-        //    from the shared buffer to the socket: no copy into `out`, so a
-        //    5 MB attachment never gets duplicated per reader.
+        // 2. Write responses with no lock held. Bodies never go through
+        //    `out`: a RAM body is written straight from its shared buffer, a
+        //    disk body is streamed in 64 KB chunks (see `Body::write_to`).
         for (seq, message) in &fetched {
             write!(self.out, "* {seq} FETCH (")?;
             for (i, item) in items.iter().enumerate() {
@@ -272,16 +272,20 @@ where
                 match *item {
                     FetchItem::Flags => self.out.extend_from_slice(b"FLAGS ()"),
                     FetchItem::Uid => write!(self.out, "UID {}", message.uid)?,
-                    FetchItem::Size => write!(self.out, "RFC822.SIZE {}", message.data.len())?,
+                    FetchItem::Size => write!(self.out, "RFC822.SIZE {}", message.body.len())?,
                     FetchItem::Content { part, label } => {
-                        let bytes = match part {
-                            Part::Full => &message.data[..],
-                            Part::Header => header(&message.data),
+                        let len = match part {
+                            Part::Full => message.body.len(),
+                            Part::Header => message.body.header_len(),
                         };
                         // An IMAP literal: `{byte count}` CRLF, then the raw bytes.
-                        write!(self.out, "{label} {{{}}}\r\n", bytes.len())?;
+                        write!(self.out, "{label} {{{len}}}\r\n")?;
                         self.flush().await?;
-                        self.conn.get_mut().write_all(bytes).await?;
+                        let socket = self.conn.get_mut();
+                        message
+                            .body
+                            .write_to(socket, len, &self.shared.disk_streams)
+                            .await?;
                     }
                 }
             }
@@ -293,8 +297,8 @@ where
         }
         write!(self.out, "{tag} OK FETCH completed\r\n")?;
         Ok(())
-        // `fetched` drops here: each Bytes handle decrements its refcount.
-        // The message data itself stays in the store.
+        // `fetched` drops here: each Body handle decrements its refcount.
+        // The message itself stays in the store.
     }
 
     fn xstats(&mut self, tag: &str) -> anyhow::Result<()> {
@@ -307,11 +311,13 @@ where
         write!(
             self.out,
             "* XSTATS imap_connections={imap} smtp_connections={smtp} messages_received={} \
-             rss_bytes={} tcp_buffer_bytes={} host_mem_available_bytes={}\r\n{tag} OK XSTATS completed\r\n",
+             rss_bytes={} spooled_bytes={} tcp_buffer_bytes={} host_mem_available_bytes={}\r\n\
+             {tag} OK XSTATS completed\r\n",
             self.shared
                 .messages_received
                 .load(std::sync::atomic::Ordering::Relaxed),
             or_zero(stats::process_rss_bytes()),
+            SPOOLED_BYTES.load(std::sync::atomic::Ordering::Relaxed),
             or_zero(stats::tcp_buffer_bytes()),
             or_zero(stats::host_mem_available_bytes()),
         )?;
@@ -330,15 +336,6 @@ where
     async fn send(&mut self, bytes: &[u8]) -> anyhow::Result<()> {
         self.conn.get_mut().write_all(bytes).await?;
         Ok(())
-    }
-}
-
-/// The header section: everything up to and including the first blank line.
-/// Returns a sub-slice of the stored message, so nothing is copied.
-fn header(message: &[u8]) -> &[u8] {
-    match message.windows(4).position(|w| w == b"\r\n\r\n") {
-        Some(i) => &message[..i + 4],
-        None => message,
     }
 }
 
@@ -366,14 +363,14 @@ mod tests {
             .store
             .deliver(
                 &recipients,
-                Bytes::from_static(b"Subject: one\r\n\r\nfirst\r\n"),
+                Bytes::from_static(b"Subject: one\r\n\r\nfirst\r\n").into(),
             )
             .unwrap();
         shared
             .store
             .deliver(
                 &recipients,
-                Bytes::from_static(b"Subject: two\r\n\r\nsecond\r\n"),
+                Bytes::from_static(b"Subject: two\r\n\r\nsecond\r\n").into(),
             )
             .unwrap();
         shared
@@ -449,7 +446,7 @@ mod tests {
         }
         shared
             .store
-            .deliver(&["utsav".to_owned()], Bytes::from_static(b"third"))
+            .deliver(&["utsav".to_owned()], Bytes::from_static(b"third").into())
             .unwrap();
 
         client
@@ -476,12 +473,5 @@ mod tests {
         let (_client, server) = tokio::io::duplex(8);
         let size = std::mem::size_of_val(&run(server, shared));
         assert!(size <= 1024, "IMAP session future grew to {size} bytes");
-    }
-
-    #[test]
-    fn header_is_a_subslice() {
-        let message = b"A: b\r\n\r\nbody";
-        assert_eq!(header(message), b"A: b\r\n\r\n");
-        assert_eq!(header(b"no blank line"), b"no blank line");
     }
 }

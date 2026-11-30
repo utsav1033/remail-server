@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::Context;
@@ -41,6 +41,16 @@ pub struct Config {
     /// 100 bytes; longer ones still work, they just take more than one read.
     pub imap_read_buffer: usize,
 
+    /// Messages up to this many bytes are kept in RAM. Bigger ones are
+    /// streamed to a spool file on disk in 64 KB chunks. 0 = everything on disk.
+    pub memory_threshold: usize,
+    /// Where spool files go. They are created already deleted, so nothing is
+    /// left here after the server exits.
+    pub spool_dir: PathBuf,
+    /// Max disk-to-socket streams at once. Each holds one 64 KB chunk, so this
+    /// is a memory budget: 2048 x 64 KB = 128 MB. Extra readers wait their turn.
+    pub max_disk_streams: usize,
+
     /// Enable the non-standard `XSTATS` IMAP command used by `remail-bench`.
     pub enable_xstats: bool,
 
@@ -65,6 +75,9 @@ impl Default for Config {
             smtp_timeout_secs: 60,
             imap_idle_timeout_secs: 30 * 60,
             imap_read_buffer: 256,
+            memory_threshold: 128 * 1024,
+            spool_dir: std::env::temp_dir(),
+            max_disk_streams: 2048,
             enable_xstats: false,
             users: HashMap::from([("utsav".into(), "password".into())]),
             demo_users: 0,
