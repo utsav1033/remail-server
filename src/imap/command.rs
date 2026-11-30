@@ -17,11 +17,23 @@ pub enum Command<'a> {
     Capability,
     Noop,
     Logout,
-    Login { user: &'a str, password: &'a str },
+    Login {
+        user: &'a str,
+        password: &'a str,
+    },
     /// `SELECT` (read-write) and `EXAMINE` (read-only) open a mailbox.
-    Select { mailbox: &'a str, read_only: bool },
-    List { pattern: &'a str },
-    Fetch { set: SequenceSet, items: Vec<FetchItem>, by: Addressing },
+    Select {
+        mailbox: &'a str,
+        read_only: bool,
+    },
+    List {
+        pattern: &'a str,
+    },
+    Fetch {
+        set: SequenceSet,
+        items: Vec<FetchItem>,
+        by: Addressing,
+    },
     /// Non-standard (the `X` prefix marks experimental commands in IMAP):
     /// server memory statistics for the benchmark.
     XStats,
@@ -35,7 +47,10 @@ pub enum FetchItem {
     Size,
     /// Message bytes sent as a literal. `label` is the name echoed back in
     /// the response (e.g. `BODY.PEEK[]` is answered as `BODY[]`).
-    Content { part: Part, label: &'static str },
+    Content {
+        part: Part,
+        label: &'static str,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,7 +68,10 @@ pub struct ParseError<'a> {
 
 pub fn parse(line: &str) -> Result<Request<'_>, ParseError<'_>> {
     let mut args = Args(line);
-    let Some(tag) = args.atom().filter(|t| !t.starts_with('*') && !t.starts_with('+')) else {
+    let Some(tag) = args
+        .atom()
+        .filter(|t| !t.starts_with('*') && !t.starts_with('+'))
+    else {
         return Err(ParseError {
             tag: "*",
             message: "Missing tag",
@@ -87,7 +105,9 @@ pub fn parse(line: &str) -> Result<Request<'_>, ParseError<'_>> {
         fetch(&mut args, Addressing::Sequence).map_err(bad)?
     } else if is("UID") {
         match args.atom() {
-            Some(sub) if sub.eq_ignore_ascii_case("FETCH") => fetch(&mut args, Addressing::Uid).map_err(bad)?,
+            Some(sub) if sub.eq_ignore_ascii_case("FETCH") => {
+                fetch(&mut args, Addressing::Uid).map_err(bad)?
+            }
             _ => return Err(bad("Only UID FETCH is supported")),
         }
     } else if is("XSTATS") {
@@ -196,26 +216,58 @@ mod tests {
 
     #[test]
     fn parses_simple_commands() {
-        assert_eq!(parse("a1 CAPABILITY").unwrap(), Request { tag: "a1", command: Command::Capability });
+        assert_eq!(
+            parse("a1 CAPABILITY").unwrap(),
+            Request {
+                tag: "a1",
+                command: Command::Capability
+            }
+        );
         assert_eq!(command("x noop"), Command::Noop);
         assert_eq!(command("x LOGOUT"), Command::Logout);
     }
 
     #[test]
     fn parses_login_with_atoms_and_quotes() {
-        assert_eq!(command("a LOGIN utsav secret"), Command::Login { user: "utsav", password: "secret" });
-        assert_eq!(command(r#"a LOGIN "utsav" "two words""#), Command::Login { user: "utsav", password: "two words" });
+        assert_eq!(
+            command("a LOGIN utsav secret"),
+            Command::Login {
+                user: "utsav",
+                password: "secret"
+            }
+        );
+        assert_eq!(
+            command(r#"a LOGIN "utsav" "two words""#),
+            Command::Login {
+                user: "utsav",
+                password: "two words"
+            }
+        );
     }
 
     #[test]
     fn parses_select_and_examine() {
-        assert_eq!(command("a SELECT INBOX"), Command::Select { mailbox: "INBOX", read_only: false });
-        assert_eq!(command(r#"a examine "inbox""#), Command::Select { mailbox: "inbox", read_only: true });
+        assert_eq!(
+            command("a SELECT INBOX"),
+            Command::Select {
+                mailbox: "INBOX",
+                read_only: false
+            }
+        );
+        assert_eq!(
+            command(r#"a examine "inbox""#),
+            Command::Select {
+                mailbox: "inbox",
+                read_only: true
+            }
+        );
     }
 
     #[test]
     fn parses_fetch_items() {
-        let Command::Fetch { items, by, .. } = command("a FETCH 1:* (FLAGS RFC822.SIZE BODY.PEEK[])") else {
+        let Command::Fetch { items, by, .. } =
+            command("a FETCH 1:* (FLAGS RFC822.SIZE BODY.PEEK[])")
+        else {
             panic!("not a fetch");
         };
         assert_eq!(by, Addressing::Sequence);
@@ -224,7 +276,10 @@ mod tests {
             [
                 FetchItem::Flags,
                 FetchItem::Size,
-                FetchItem::Content { part: Part::Full, label: "BODY[]" }
+                FetchItem::Content {
+                    part: Part::Full,
+                    label: "BODY[]"
+                }
             ]
         );
     }
@@ -240,10 +295,25 @@ mod tests {
 
     #[test]
     fn reports_errors_with_the_tag() {
-        assert_eq!(parse("a1 SEARCH ALL").unwrap_err(), ParseError { tag: "a1", message: "Unsupported command" });
-        assert_eq!(parse("a2 FETCH 0 FLAGS").unwrap_err().message, "Invalid sequence set");
-        assert_eq!(parse("a3 FETCH 1 ENVELOPE").unwrap_err().message, "Unsupported FETCH item");
-        assert_eq!(parse("a4 NOOP extra").unwrap_err().message, "Unexpected extra arguments");
+        assert_eq!(
+            parse("a1 SEARCH ALL").unwrap_err(),
+            ParseError {
+                tag: "a1",
+                message: "Unsupported command"
+            }
+        );
+        assert_eq!(
+            parse("a2 FETCH 0 FLAGS").unwrap_err().message,
+            "Invalid sequence set"
+        );
+        assert_eq!(
+            parse("a3 FETCH 1 ENVELOPE").unwrap_err().message,
+            "Unsupported FETCH item"
+        );
+        assert_eq!(
+            parse("a4 NOOP extra").unwrap_err().message,
+            "Unexpected extra arguments"
+        );
         assert_eq!(parse("").unwrap_err().tag, "*");
     }
 }

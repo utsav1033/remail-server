@@ -37,7 +37,8 @@ pub struct Config {
     /// IMAP: RFC 3501 says idle clients must be allowed at least 30 minutes.
     pub imap_idle_timeout_secs: u64,
     /// Per-connection IMAP read buffer. Kept small because idle IMAP
-    /// connections are the ones we have 100k of.
+    /// connections are the ones we have 100k of. Typical commands are under
+    /// 100 bytes; longer ones still work, they just take more than one read.
     pub imap_read_buffer: usize,
 
     /// Enable the non-standard `XSTATS` IMAP command used by `remail-bench`.
@@ -63,7 +64,7 @@ impl Default for Config {
             max_recipients: 100,
             smtp_timeout_secs: 60,
             imap_idle_timeout_secs: 30 * 60,
-            imap_read_buffer: 512,
+            imap_read_buffer: 256,
             enable_xstats: false,
             users: HashMap::from([("utsav".into(), "password".into())]),
             demo_users: 0,

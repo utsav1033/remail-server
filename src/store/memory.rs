@@ -78,7 +78,10 @@ impl MailStore for MemoryStore {
             // A poisoned lock means another thread panicked while holding it.
             // Our writes are a single push, so the data is still consistent:
             // take the guard anyway instead of failing every later request.
-            let mut mailbox = self.mailbox(user)?.write().unwrap_or_else(PoisonError::into_inner);
+            let mut mailbox = self
+                .mailbox(user)?
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
             let uid = mailbox.next_uid;
             mailbox.next_uid += 1;
             mailbox.messages.push(Message {
@@ -90,7 +93,10 @@ impl MailStore for MemoryStore {
     }
 
     fn status(&self, user: &str) -> Result<MailboxStatus, StoreError> {
-        let mailbox = self.mailbox(user)?.read().unwrap_or_else(PoisonError::into_inner);
+        let mailbox = self
+            .mailbox(user)?
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
         Ok(MailboxStatus {
             exists: mailbox.messages.len() as u32,
             uid_next: mailbox.next_uid,
@@ -105,7 +111,10 @@ impl MailStore for MemoryStore {
         by: Addressing,
         out: &mut Vec<(u32, Message)>,
     ) -> Result<(), StoreError> {
-        let mailbox = self.mailbox(user)?.read().unwrap_or_else(PoisonError::into_inner);
+        let mailbox = self
+            .mailbox(user)?
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
         let messages = &mailbox.messages;
         let (lo, hi) = (*range.start(), *range.end());
 
@@ -142,8 +151,12 @@ mod tests {
     #[test]
     fn deliver_assigns_increasing_uids() {
         let store = store();
-        store.deliver(&["alice".into()], Bytes::from_static(b"one")).unwrap();
-        store.deliver(&["alice".into()], Bytes::from_static(b"two")).unwrap();
+        store
+            .deliver(&["alice".into()], Bytes::from_static(b"one"))
+            .unwrap();
+        store
+            .deliver(&["alice".into()], Bytes::from_static(b"two"))
+            .unwrap();
 
         let status = store.status("alice").unwrap();
         assert_eq!(status.exists, 2);
@@ -154,11 +167,17 @@ mod tests {
     fn one_copy_shared_by_all_recipients() {
         let store = store();
         let data = Bytes::from(vec![b'x'; 100 * 1024]);
-        store.deliver(&["alice".into(), "bob".into()], data.clone()).unwrap();
+        store
+            .deliver(&["alice".into(), "bob".into()], data.clone())
+            .unwrap();
 
         let mut out = Vec::new();
-        store.fetch("alice", 1..=1, Addressing::Sequence, &mut out).unwrap();
-        store.fetch("bob", 1..=1, Addressing::Sequence, &mut out).unwrap();
+        store
+            .fetch("alice", 1..=1, Addressing::Sequence, &mut out)
+            .unwrap();
+        store
+            .fetch("bob", 1..=1, Addressing::Sequence, &mut out)
+            .unwrap();
         // Same pointer = same allocation: zero copies across mailboxes.
         assert_eq!(out[0].1.data.as_ptr(), data.as_ptr());
         assert_eq!(out[1].1.data.as_ptr(), data.as_ptr());
@@ -168,19 +187,27 @@ mod tests {
     fn fetch_by_sequence_and_uid() {
         let store = store();
         for body in [&b"a"[..], b"b", b"c"] {
-            store.deliver(&["bob".into()], Bytes::copy_from_slice(body)).unwrap();
+            store
+                .deliver(&["bob".into()], Bytes::copy_from_slice(body))
+                .unwrap();
         }
         let mut out = Vec::new();
-        store.fetch("bob", 2..=u32::MAX, Addressing::Sequence, &mut out).unwrap();
+        store
+            .fetch("bob", 2..=u32::MAX, Addressing::Sequence, &mut out)
+            .unwrap();
         assert_eq!(out.iter().map(|(seq, _)| *seq).collect::<Vec<_>>(), [2, 3]);
 
         out.clear();
-        store.fetch("bob", 3..=3, Addressing::Uid, &mut out).unwrap();
+        store
+            .fetch("bob", 3..=3, Addressing::Uid, &mut out)
+            .unwrap();
         assert_eq!(out.len(), 1);
         assert_eq!(&out[0].1.data[..], b"c");
 
         out.clear();
-        store.fetch("bob", 10..=20, Addressing::Uid, &mut out).unwrap();
+        store
+            .fetch("bob", 10..=20, Addressing::Uid, &mut out)
+            .unwrap();
         assert!(out.is_empty());
     }
 

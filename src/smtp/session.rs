@@ -29,7 +29,10 @@ enum State {
     /// Have a sender; need at least one recipient.
     MailFrom { size_hint: usize },
     /// Have one or more recipients; more RCPTs or DATA may follow.
-    RcptTo { recipients: Vec<String>, size_hint: usize },
+    RcptTo {
+        recipients: Vec<String>,
+        size_hint: usize,
+    },
 }
 
 /// Drives one connection until QUIT, an error, a timeout, or disconnect.
@@ -53,10 +56,21 @@ where
     send(&mut conn, &out).await?;
 
     loop {
-        match net::read_line(&mut conn, &mut line, config.max_line_len, config.smtp_timeout()).await {
+        match net::read_line(
+            &mut conn,
+            &mut line,
+            config.max_line_len,
+            config.smtp_timeout(),
+        )
+        .await
+        {
             Ok(()) => {}
-            Err(LineError::TooLong(_)) => return send(&mut conn, b"500 5.5.2 Line too long\r\n").await,
-            Err(LineError::Timeout) => return send(&mut conn, b"421 4.4.2 Timeout, closing connection\r\n").await,
+            Err(LineError::TooLong(_)) => {
+                return send(&mut conn, b"500 5.5.2 Line too long\r\n").await;
+            }
+            Err(LineError::Timeout) => {
+                return send(&mut conn, b"421 4.4.2 Timeout, closing connection\r\n").await;
+            }
             Err(LineError::Closed) => return Ok(()),
             Err(LineError::Io(err)) => return Err(err.into()),
         }
@@ -102,7 +116,11 @@ where
                 }
                 // Move the recipients out of the state (no clone), leaving
                 // `Greeted`: after DATA, a new transaction starts anyway.
-                let State::RcptTo { recipients, size_hint } = std::mem::replace(&mut state, State::Greeted) else {
+                let State::RcptTo {
+                    recipients,
+                    size_hint,
+                } = std::mem::replace(&mut state, State::Greeted)
+                else {
                     unreachable!("checked just above");
                 };
                 send(&mut conn, b"354 End data with <CR><LF>.<CR><LF>\r\n").await?;
@@ -260,10 +278,18 @@ mod tests {
         )
         .await;
         // EHLO's reply is 4 lines (hostname, SIZE, 8BITMIME, PIPELINING).
-        assert_eq!(codes(&replies), ["220", "250", "250", "250", "250", "250", "250", "354", "250", "221"]);
+        assert_eq!(
+            codes(&replies),
+            [
+                "220", "250", "250", "250", "250", "250", "250", "354", "250", "221"
+            ]
+        );
 
         let mut out = Vec::new();
-        shared.store.fetch("utsav", 1..=1, Addressing::Sequence, &mut out).unwrap();
+        shared
+            .store
+            .fetch("utsav", 1..=1, Addressing::Sequence, &mut out)
+            .unwrap();
         assert_eq!(&out[0].1.data[..], b"Subject: hi\r\n\r\nhello\r\n");
     }
 
@@ -276,7 +302,10 @@ mod tests {
         )
         .await;
         let mut out = Vec::new();
-        shared.store.fetch("utsav", 1..=1, Addressing::Sequence, &mut out).unwrap();
+        shared
+            .store
+            .fetch("utsav", 1..=1, Addressing::Sequence, &mut out)
+            .unwrap();
         assert_eq!(&out[0].1.data[..], b".leading dot\r\n..\r\n");
     }
 
@@ -292,14 +321,18 @@ mod tests {
             codes(&replies),
             // greet, MAIL before HELO, HELO, DATA too early, RCPT too early,
             // MAIL ok, unknown user, foreign domain, DATA without RCPT, RSET, QUIT
-            ["220", "503", "250", "503", "503", "250", "550", "550", "503", "250", "221"]
+            [
+                "220", "503", "250", "503", "503", "250", "550", "550", "503", "250", "221"
+            ]
         );
     }
 
     #[tokio::test]
     async fn rejects_oversized_messages() {
-        let mut config = Config::default();
-        config.max_message_size = 10;
+        let config = Config {
+            max_message_size: 10,
+            ..Config::default()
+        };
         let shared = Arc::new(Shared::new(config));
 
         let replies = converse(&shared, "HELO me\r\nMAIL FROM:<a@b> SIZE=11\r\nQUIT\r\n").await;

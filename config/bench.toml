@@ -1,0 +1,17 @@
+# Config for load testing with remail-bench (used by docker-compose).
+hostname = "remail"
+domain = "local"
+smtp_addr = "0.0.0.0:2525"
+imap_addr = "0.0.0.0:1143"
+
+imap_max_connections = 150000
+smtp_max_connections = 1024
+max_message_size = 10485760   # 10 MB: room for 5 MB images
+
+# Creates user0..user999 (password "password"), each with an INBOX.
+demo_users = 1000
+# Non-standard XSTATS command: lets the bench read server memory.
+enable_xstats = true
+
+[users]
+utsav = "password"

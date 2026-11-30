@@ -8,7 +8,10 @@ pub enum Command<'a> {
     Helo(&'a str),
     Ehlo(&'a str),
     /// `MAIL FROM:<path> [SIZE=n]`. An empty path (`<>`) is legal (bounces).
-    MailFrom { path: &'a str, size: Option<usize> },
+    MailFrom {
+        path: &'a str,
+        size: Option<usize>,
+    },
     RcptTo(&'a str),
     Data,
     Rset,
@@ -31,7 +34,11 @@ pub fn parse(line: &str) -> Command<'_> {
         if args.is_empty() {
             return Command::Syntax("Syntax: HELO/EHLO <hostname>");
         }
-        return if is("HELO") { Command::Helo(args) } else { Command::Ehlo(args) };
+        return if is("HELO") {
+            Command::Helo(args)
+        } else {
+            Command::Ehlo(args)
+        };
     }
     if is("MAIL") {
         return match strip_prefix_ignore_case(args, "FROM:").and_then(split_path) {
@@ -70,7 +77,8 @@ pub fn local_part<'a>(address: &'a str, our_domain: &str) -> Option<&'a str> {
 
 fn strip_prefix_ignore_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
     let head = s.get(..prefix.len())?;
-    head.eq_ignore_ascii_case(prefix).then(|| &s[prefix.len()..])
+    head.eq_ignore_ascii_case(prefix)
+        .then(|| &s[prefix.len()..])
 }
 
 /// `" <a@b> SIZE=10"` -> `("a@b", "SIZE=10")`
@@ -84,7 +92,10 @@ fn split_path(s: &str) -> Option<(&str, &str)> {
 fn parse_size(params: &str) -> Result<Option<usize>, &'static str> {
     for param in params.split_ascii_whitespace() {
         if let Some(value) = strip_prefix_ignore_case(param, "SIZE=") {
-            return value.parse().map(Some).map_err(|_| "Invalid SIZE parameter");
+            return value
+                .parse()
+                .map(Some)
+                .map_err(|_| "Invalid SIZE parameter");
         }
     }
     Ok(None)
@@ -97,7 +108,10 @@ mod tests {
     #[test]
     fn parses_commands_case_insensitively() {
         assert_eq!(parse("helo client"), Command::Helo("client"));
-        assert_eq!(parse("EHLO client.example"), Command::Ehlo("client.example"));
+        assert_eq!(
+            parse("EHLO client.example"),
+            Command::Ehlo("client.example")
+        );
         assert_eq!(parse("data"), Command::Data);
         assert_eq!(parse("QuIt"), Command::Quit);
         assert_eq!(parse("NOOP hello"), Command::Noop);
@@ -106,16 +120,40 @@ mod tests {
 
     #[test]
     fn parses_mail_from() {
-        assert_eq!(parse("MAIL FROM:<a@b.c>"), Command::MailFrom { path: "a@b.c", size: None });
-        assert_eq!(parse("mail from: <a@b.c> SIZE=1234"), Command::MailFrom { path: "a@b.c", size: Some(1234) });
-        assert_eq!(parse("MAIL FROM:<>"), Command::MailFrom { path: "", size: None });
+        assert_eq!(
+            parse("MAIL FROM:<a@b.c>"),
+            Command::MailFrom {
+                path: "a@b.c",
+                size: None
+            }
+        );
+        assert_eq!(
+            parse("mail from: <a@b.c> SIZE=1234"),
+            Command::MailFrom {
+                path: "a@b.c",
+                size: Some(1234)
+            }
+        );
+        assert_eq!(
+            parse("MAIL FROM:<>"),
+            Command::MailFrom {
+                path: "",
+                size: None
+            }
+        );
         assert!(matches!(parse("MAIL a@b.c"), Command::Syntax(_)));
-        assert!(matches!(parse("MAIL FROM:<a@b> SIZE=big"), Command::Syntax(_)));
+        assert!(matches!(
+            parse("MAIL FROM:<a@b> SIZE=big"),
+            Command::Syntax(_)
+        ));
     }
 
     #[test]
     fn parses_rcpt_to() {
-        assert_eq!(parse("RCPT TO:<utsav@local>"), Command::RcptTo("utsav@local"));
+        assert_eq!(
+            parse("RCPT TO:<utsav@local>"),
+            Command::RcptTo("utsav@local")
+        );
         assert!(matches!(parse("RCPT TO:<>"), Command::Syntax(_)));
         assert!(matches!(parse("RCPT utsav@local"), Command::Syntax(_)));
     }

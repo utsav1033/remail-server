@@ -35,8 +35,12 @@ pub fn bind(addr: SocketAddr) -> std::io::Result<TcpListener> {
 /// we're full we simply stop accepting: new clients queue in the kernel's
 /// backlog (natural backpressure) instead of us accepting and then dropping
 /// them. The permit moves into the task and is released when it ends.
-pub async fn serve<H, Fut>(listener: TcpListener, slots: Arc<Semaphore>, protocol: &'static str, handler: H)
-where
+pub async fn serve<H, Fut>(
+    listener: TcpListener,
+    slots: Arc<Semaphore>,
+    protocol: &'static str,
+    handler: H,
+) where
     H: Fn(TcpStream) -> Fut,
     Fut: Future<Output = anyhow::Result<()>> + Send + 'static,
 {
@@ -86,7 +90,12 @@ pub enum LineError {
 ///
 /// We don't use `AsyncBufReadExt::read_line` because it has no limit: a
 /// client that never sends `\n` could make us buffer gigabytes.
-pub async fn read_line<R>(reader: &mut R, line: &mut Vec<u8>, max: usize, timeout: Duration) -> Result<(), LineError>
+pub async fn read_line<R>(
+    reader: &mut R,
+    line: &mut Vec<u8>,
+    max: usize,
+    timeout: Duration,
+) -> Result<(), LineError>
 where
     R: AsyncBufRead + Unpin,
 {
@@ -155,7 +164,10 @@ mod tests {
         assert_eq!(line, b"HELO a\r\n");
         read_line(&mut reader, &mut line, 100, T).await.unwrap();
         assert_eq!(trim_crlf(&line), b"QUIT");
-        assert!(matches!(read_line(&mut reader, &mut line, 100, T).await, Err(LineError::Closed)));
+        assert!(matches!(
+            read_line(&mut reader, &mut line, 100, T).await,
+            Err(LineError::Closed)
+        ));
     }
 
     #[tokio::test]

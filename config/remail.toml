@@ -1,0 +1,22 @@
+# Example config. Every key is optional; these are the defaults
+# (except [users], which defaults to utsav/password).
+hostname = "localhost"
+domain = "local"               # accept RCPT TO:<user@local>
+smtp_addr = "0.0.0.0:2525"
+imap_addr = "0.0.0.0:1143"
+
+smtp_max_connections = 1024
+imap_max_connections = 120000
+max_line_len = 4096            # bytes
+max_message_size = 10485760    # bytes (10 MB)
+max_recipients = 100
+smtp_timeout_secs = 60
+imap_idle_timeout_secs = 1800  # RFC 3501 minimum: 30 minutes
+imap_read_buffer = 256         # bytes per IMAP connection
+
+enable_xstats = false
+demo_users = 0
+
+[users]
+utsav = "password"
+alice = "wonderland"

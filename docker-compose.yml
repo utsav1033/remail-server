@@ -1,0 +1,31 @@
+# Server:      docker compose up -d server
+# Load test:   docker compose run --rm bench
+#              docker compose run --rm bench --connections 50000 --hold-secs 60
+services:
+  server:
+    build: .
+    image: remail-server
+    command: ["--config", "/etc/remail/bench.toml"]
+    ports:
+      - "2525:2525"   # SMTP
+      - "1143:1143"   # IMAP
+    environment:
+      RUST_LOG: info
+    ulimits:
+      nofile: { soft: 1048576, hard: 1048576 }   # one fd per connection
+    sysctls:
+      net.core.somaxconn: 65535                  # accept backlog
+      net.ipv4.tcp_max_syn_backlog: 65535
+      net.ipv4.ip_local_port_range: "1024 65000" # client ports (bench shares this netns)
+
+  bench:
+    image: remail-server
+    profiles: ["bench"]          # not started by a plain `docker compose up`
+    depends_on: [server]
+    # Share the server's network namespace: connect over loopback, and use two
+    # loopback IPs as destinations so the client gets 2 x ~64k ephemeral ports.
+    network_mode: "service:server"
+    entrypoint: ["remail-bench"]
+    command: ["--imap", "127.0.0.1:1143,127.0.0.2:1143", "--connections", "100000", "--hold-secs", "30"]
+    ulimits:
+      nofile: { soft: 1048576, hard: 1048576 }

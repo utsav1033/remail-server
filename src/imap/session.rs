@@ -6,9 +6,11 @@
 //! ```
 //!
 //! Memory matters most here: IMAP clients stay connected for hours, so a
-//! server holds far more idle IMAP connections than anything else. Per
-//! connection we keep only: a small read buffer, two Vecs that are usually
-//! empty, the state enum, and one `Arc` to shared state.
+//! server holds far more idle IMAP connections than anything else. While a
+//! connection is idle we keep only: a small read buffer, the state enum, and
+//! one `Arc` to shared state. Line and response buffers are freed between
+//! commands (measured: ~0.5 KB less per idle connection; the cost is one
+//! small allocation per command, which is noise next to a network round trip).
 
 use std::io::Write as _;
 use std::sync::Arc;
@@ -20,9 +22,6 @@ use super::sequence::SequenceSet;
 use crate::net::{self, LineError, trim_crlf};
 use crate::store::{Addressing, Message};
 use crate::{Shared, stats};
-
-/// Buffers bigger than this are released after each command.
-const KEEP_BUFFER: usize = 1024;
 
 enum State {
     NotAuthenticated,
@@ -48,10 +47,8 @@ struct Session<S> {
     conn: BufReader<S>,
     shared: Arc<Shared>,
     state: State,
-    /// Reused for building responses, so most commands allocate nothing.
+    /// Response being built; written to the socket by `flush`.
     out: Vec<u8>,
-    /// Reused for FETCH results.
-    fetched: Vec<(u32, Message)>,
 }
 
 pub async fn run<S>(stream: S, shared: Arc<Shared>) -> anyhow::Result<()>
@@ -64,23 +61,37 @@ where
         shared,
         state: State::NotAuthenticated,
         out: Vec::new(),
-        fetched: Vec::new(),
     };
-    session.send(b"* OK [CAPABILITY IMAP4rev1] remail ready\r\n").await?;
+    session
+        .send(b"* OK [CAPABILITY IMAP4rev1] remail ready\r\n")
+        .await?;
 
     loop {
         let config = &session.shared.config;
-        let read = net::read_line(&mut session.conn, &mut line, config.max_line_len, config.imap_idle_timeout()).await;
+        let read = net::read_line(
+            &mut session.conn,
+            &mut line,
+            config.max_line_len,
+            config.imap_idle_timeout(),
+        )
+        .await;
         match read {
             Ok(()) => {}
             Err(LineError::TooLong(_)) => return session.send(b"* BYE Line too long\r\n").await,
-            Err(LineError::Timeout) => return session.send(b"* BYE Autologout; idle for too long\r\n").await,
+            Err(LineError::Timeout) => {
+                return session
+                    .send(b"* BYE Autologout; idle for too long\r\n")
+                    .await;
+            }
             Err(LineError::Closed) => return Ok(()),
             Err(LineError::Io(err)) => return Err(err.into()),
         }
 
         let flow = match std::str::from_utf8(trim_crlf(&line)) {
-            Err(_) => session.send(b"* BAD Invalid UTF-8\r\n").await.map(|()| Flow::Continue)?,
+            Err(_) => session
+                .send(b"* BAD Invalid UTF-8\r\n")
+                .await
+                .map(|()| Flow::Continue)?,
             Ok(text) => match command::parse(text) {
                 Ok(request) => session.handle(request.tag, request.command).await?,
                 Err(err) => {
@@ -95,12 +106,10 @@ where
             return Ok(());
         }
 
-        // Back to idle: return any big buffers to the allocator.
-        net::shrink_if_large(&mut line, KEEP_BUFFER);
-        net::shrink_if_large(&mut session.out, KEEP_BUFFER);
-        if session.fetched.capacity() > 64 {
-            session.fetched = Vec::new();
-        }
+        // Back to idle: free the buffers (assigning a new empty Vec drops the
+        // old allocation; `Vec::new()` itself allocates nothing).
+        line = Vec::new();
+        session.out = Vec::new();
     }
 }
 
@@ -112,14 +121,20 @@ where
         self.out.clear();
         match command {
             Command::Capability => {
-                write!(self.out, "* CAPABILITY IMAP4rev1\r\n{tag} OK CAPABILITY completed\r\n")?;
+                write!(
+                    self.out,
+                    "* CAPABILITY IMAP4rev1\r\n{tag} OK CAPABILITY completed\r\n"
+                )?;
             }
             Command::Noop => {
                 self.report_new_messages()?;
                 write!(self.out, "{tag} OK NOOP completed\r\n")?;
             }
             Command::Logout => {
-                write!(self.out, "* BYE Logging out\r\n{tag} OK LOGOUT completed\r\n")?;
+                write!(
+                    self.out,
+                    "* BYE Logging out\r\n{tag} OK LOGOUT completed\r\n"
+                )?;
                 self.flush().await?;
                 return Ok(Flow::Close);
             }
@@ -146,7 +161,10 @@ where
                 self.state = State::Authenticated { user: user.into() };
                 write!(self.out, "{tag} OK LOGIN completed\r\n")?;
             }
-            _ => write!(self.out, "{tag} NO [AUTHENTICATIONFAILED] Invalid credentials\r\n")?,
+            _ => write!(
+                self.out,
+                "{tag} NO [AUTHENTICATIONFAILED] Invalid credentials\r\n"
+            )?,
         }
         Ok(())
     }
@@ -194,9 +212,11 @@ where
         }
         if pattern.is_empty() {
             // Special case from the RFC: asks for the hierarchy delimiter.
-            self.out.extend_from_slice(b"* LIST (\\Noselect) \"/\" \"\"\r\n");
+            self.out
+                .extend_from_slice(b"* LIST (\\Noselect) \"/\" \"\"\r\n");
         } else if pattern == "*" || pattern == "%" || pattern.eq_ignore_ascii_case("INBOX") {
-            self.out.extend_from_slice(b"* LIST (\\HasNoChildren) \"/\" INBOX\r\n");
+            self.out
+                .extend_from_slice(b"* LIST (\\HasNoChildren) \"/\" INBOX\r\n");
         }
         write!(self.out, "{tag} OK LIST completed\r\n")?;
         Ok(())
@@ -214,7 +234,13 @@ where
         Ok(())
     }
 
-    async fn fetch(&mut self, tag: &str, set: &SequenceSet, items: &[FetchItem], by: Addressing) -> anyhow::Result<()> {
+    async fn fetch(
+        &mut self,
+        tag: &str,
+        set: &SequenceSet,
+        items: &[FetchItem],
+        by: Addressing,
+    ) -> anyhow::Result<()> {
         let State::Selected { user, exists } = &self.state else {
             write!(self.out, "{tag} NO Select a mailbox first\r\n")?;
             return Ok(());
@@ -227,16 +253,16 @@ where
 
         // 1. Collect matching messages. The store holds its lock only
         //    while copying (seq, uid, Bytes) handles: refcount bumps, no data.
+        let mut fetched: Vec<(u32, Message)> = Vec::new();
         for range in set.resolve(largest) {
-            self.shared.store.fetch(user, range, by, &mut self.fetched)?;
+            self.shared.store.fetch(user, range, by, &mut fetched)?;
         }
         // Hide messages that arrived after the client's last EXISTS.
-        self.fetched.retain(|(seq, _)| *seq <= exists);
+        fetched.retain(|(seq, _)| *seq <= exists);
 
         // 2. Write responses with no lock held. Message bytes go straight
         //    from the shared buffer to the socket: no copy into `out`, so a
         //    5 MB attachment never gets duplicated per reader.
-        let fetched = std::mem::take(&mut self.fetched);
         for (seq, message) in &fetched {
             write!(self.out, "* {seq} FETCH (")?;
             for (i, item) in items.iter().enumerate() {
@@ -266,11 +292,9 @@ where
             }
         }
         write!(self.out, "{tag} OK FETCH completed\r\n")?;
-
-        // Give the (now empty) Vec back so its allocation is reused next time.
-        self.fetched = fetched;
-        self.fetched.clear(); // drops the Bytes handles (refcount decrements)
         Ok(())
+        // `fetched` drops here: each Bytes handle decrements its refcount.
+        // The message data itself stays in the store.
     }
 
     fn xstats(&mut self, tag: &str) -> anyhow::Result<()> {
@@ -284,7 +308,9 @@ where
             self.out,
             "* XSTATS imap_connections={imap} smtp_connections={smtp} messages_received={} \
              rss_bytes={} tcp_buffer_bytes={} host_mem_available_bytes={}\r\n{tag} OK XSTATS completed\r\n",
-            self.shared.messages_received.load(std::sync::atomic::Ordering::Relaxed),
+            self.shared
+                .messages_received
+                .load(std::sync::atomic::Ordering::Relaxed),
             or_zero(stats::process_rss_bytes()),
             or_zero(stats::tcp_buffer_bytes()),
             or_zero(stats::host_mem_available_bytes()),
@@ -336,8 +362,20 @@ mod tests {
     fn shared_with_mail() -> Arc<Shared> {
         let shared = Arc::new(Shared::new(Config::default()));
         let recipients = ["utsav".to_owned()];
-        shared.store.deliver(&recipients, Bytes::from_static(b"Subject: one\r\n\r\nfirst\r\n")).unwrap();
-        shared.store.deliver(&recipients, Bytes::from_static(b"Subject: two\r\n\r\nsecond\r\n")).unwrap();
+        shared
+            .store
+            .deliver(
+                &recipients,
+                Bytes::from_static(b"Subject: one\r\n\r\nfirst\r\n"),
+            )
+            .unwrap();
+        shared
+            .store
+            .deliver(
+                &recipients,
+                Bytes::from_static(b"Subject: two\r\n\r\nsecond\r\n"),
+            )
+            .unwrap();
         shared
     }
 
@@ -361,7 +399,10 @@ mod tests {
             "* BYE",
             "a6 OK LOGOUT completed\r\n",
         ] {
-            assert!(output.contains(expected), "missing {expected:?} in:\n{output}");
+            assert!(
+                output.contains(expected),
+                "missing {expected:?} in:\n{output}"
+            );
         }
     }
 
@@ -383,7 +424,10 @@ mod tests {
             "a6 BAD Unsupported command",
             "a7 BAD Unsupported command", // XSTATS is off by default
         ] {
-            assert!(output.contains(expected), "missing {expected:?} in:\n{output}");
+            assert!(
+                output.contains(expected),
+                "missing {expected:?} in:\n{output}"
+            );
         }
     }
 
@@ -392,7 +436,10 @@ mod tests {
         let shared = shared_with_mail();
         let (mut client, server) = tokio::io::duplex(64 * 1024);
         let task = tokio::spawn(run(server, Arc::clone(&shared)));
-        client.write_all(b"a1 LOGIN utsav password\r\na2 SELECT INBOX\r\n").await.unwrap();
+        client
+            .write_all(b"a1 LOGIN utsav password\r\na2 SELECT INBOX\r\n")
+            .await
+            .unwrap();
         // Wait until SELECT has been answered before delivering more mail.
         let mut seen = String::new();
         let mut buf = [0u8; 1024];
@@ -400,9 +447,15 @@ mod tests {
             let n = client.read(&mut buf).await.unwrap();
             seen.push_str(std::str::from_utf8(&buf[..n]).unwrap());
         }
-        shared.store.deliver(&["utsav".to_owned()], Bytes::from_static(b"third")).unwrap();
+        shared
+            .store
+            .deliver(&["utsav".to_owned()], Bytes::from_static(b"third"))
+            .unwrap();
 
-        client.write_all(b"a3 FETCH 3 FLAGS\r\na4 NOOP\r\na5 FETCH 3 FLAGS\r\na6 LOGOUT\r\n").await.unwrap();
+        client
+            .write_all(b"a3 FETCH 3 FLAGS\r\na4 NOOP\r\na5 FETCH 3 FLAGS\r\na6 LOGOUT\r\n")
+            .await
+            .unwrap();
         let mut output = String::new();
         client.read_to_string(&mut output).await.unwrap();
         task.await.unwrap().unwrap();
@@ -412,6 +465,17 @@ mod tests {
         assert!(!output[..output.find("a3 OK").unwrap()].contains("* 3 FETCH"));
         assert!(output.contains("* 3 EXISTS\r\na4 OK"));
         assert!(output.contains("* 3 FETCH (FLAGS ())\r\na5 OK"));
+    }
+
+    /// Every idle connection is one of these futures (Tokio stores it on the
+    /// heap in the task). Guard against accidentally making it bigger, e.g.
+    /// by putting a large array on the "stack" of an async fn.
+    #[test]
+    fn session_future_stays_small() {
+        let shared = Arc::new(Shared::new(Config::default()));
+        let (_client, server) = tokio::io::duplex(8);
+        let size = std::mem::size_of_val(&run(server, shared));
+        assert!(size <= 1024, "IMAP session future grew to {size} bytes");
     }
 
     #[test]

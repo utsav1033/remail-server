@@ -75,8 +75,10 @@ pub struct Server {
 
 impl Server {
     pub async fn bind(config: Config) -> anyhow::Result<Self> {
-        let smtp = net::bind(config.smtp_addr).with_context(|| format!("binding SMTP on {}", config.smtp_addr))?;
-        let imap = net::bind(config.imap_addr).with_context(|| format!("binding IMAP on {}", config.imap_addr))?;
+        let smtp = net::bind(config.smtp_addr)
+            .with_context(|| format!("binding SMTP on {}", config.smtp_addr))?;
+        let imap = net::bind(config.imap_addr)
+            .with_context(|| format!("binding IMAP on {}", config.imap_addr))?;
         Ok(Self {
             smtp,
             imap,
@@ -103,13 +105,19 @@ impl Server {
         );
 
         let smtp_shared = Arc::clone(&shared);
-        let smtp_loop = net::serve(smtp, Arc::clone(&shared.smtp_slots), "smtp", move |stream| {
-            smtp::session::run(stream, Arc::clone(&smtp_shared))
-        });
+        let smtp_loop = net::serve(
+            smtp,
+            Arc::clone(&shared.smtp_slots),
+            "smtp",
+            move |stream| smtp::session::run(stream, Arc::clone(&smtp_shared)),
+        );
         let imap_shared = Arc::clone(&shared);
-        let imap_loop = net::serve(imap, Arc::clone(&shared.imap_slots), "imap", move |stream| {
-            imap::session::run(stream, Arc::clone(&imap_shared))
-        });
+        let imap_loop = net::serve(
+            imap,
+            Arc::clone(&shared.imap_slots),
+            "imap",
+            move |stream| imap::session::run(stream, Arc::clone(&imap_shared)),
+        );
 
         // Both loops run forever; `join!` polls them concurrently on this task.
         tokio::join!(smtp_loop, imap_loop);

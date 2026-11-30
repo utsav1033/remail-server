@@ -36,7 +36,10 @@ async fn smtp(conn: &mut BufReader<TcpStream>, line: &str) -> String {
 
 /// Sends a tagged IMAP command and returns everything up to its tagged reply.
 async fn imap(conn: &mut BufReader<TcpStream>, tag: &str, command: &str) -> String {
-    conn.get_mut().write_all(format!("{tag} {command}\r\n").as_bytes()).await.unwrap();
+    conn.get_mut()
+        .write_all(format!("{tag} {command}\r\n").as_bytes())
+        .await
+        .unwrap();
     let mut response = String::new();
     let done = format!("{tag} ");
     loop {
@@ -58,8 +61,16 @@ async fn mail_sent_over_smtp_is_readable_over_imap() {
     s.read_line(&mut greeting).await.unwrap();
     assert!(greeting.starts_with("220"));
     assert!(smtp(&mut s, "EHLO test\r\n").await.starts_with("250 "));
-    assert!(smtp(&mut s, "MAIL FROM:<sender@example.com>\r\n").await.starts_with("250"));
-    assert!(smtp(&mut s, "RCPT TO:<utsav@local>\r\n").await.starts_with("250"));
+    assert!(
+        smtp(&mut s, "MAIL FROM:<sender@example.com>\r\n")
+            .await
+            .starts_with("250")
+    );
+    assert!(
+        smtp(&mut s, "RCPT TO:<utsav@local>\r\n")
+            .await
+            .starts_with("250")
+    );
     assert!(smtp(&mut s, "DATA\r\n").await.starts_with("354"));
     let reply = smtp(&mut s, "Subject: hello\r\n\r\nIt works.\r\n..dot\r\n.\r\n").await;
     assert!(reply.starts_with("250"), "{reply}");
@@ -70,8 +81,16 @@ async fn mail_sent_over_smtp_is_readable_over_imap() {
     let mut greeting = String::new();
     i.read_line(&mut greeting).await.unwrap();
     assert!(greeting.starts_with("* OK"));
-    assert!(imap(&mut i, "a1", "LOGIN utsav password").await.contains("a1 OK"));
-    assert!(imap(&mut i, "a2", "SELECT INBOX").await.contains("* 1 EXISTS"));
+    assert!(
+        imap(&mut i, "a1", "LOGIN utsav password")
+            .await
+            .contains("a1 OK")
+    );
+    assert!(
+        imap(&mut i, "a2", "SELECT INBOX")
+            .await
+            .contains("* 1 EXISTS")
+    );
 
     let body = "Subject: hello\r\n\r\nIt works.\r\n.dot\r\n";
     let response = imap(&mut i, "a3", "UID FETCH 1:* (RFC822.SIZE BODY[])").await;
@@ -110,7 +129,10 @@ async fn large_message_round_trip() {
     i.read_line(&mut greeting).await.unwrap();
     imap(&mut i, "a1", "LOGIN utsav password").await;
     imap(&mut i, "a2", "SELECT INBOX").await;
-    i.get_mut().write_all(b"a3 FETCH 1 BODY[]\r\n").await.unwrap();
+    i.get_mut()
+        .write_all(b"a3 FETCH 1 BODY[]\r\n")
+        .await
+        .unwrap();
 
     let mut header = String::new();
     i.read_line(&mut header).await.unwrap();
