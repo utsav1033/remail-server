@@ -128,4 +128,4 @@ docker compose run --rm bench --imap 127.0.0.1:1143,127.0.0.2:1143 --connections
 
 ## bottom line
 
-This prototype answers one question: can a single machine hold 100k connected users, with this mix of email sizes, without memory getting out of hand. A production mail server builds a lot on top of that core, like keeping mail safe across restarts, encryption and login security, delivery to other providers, and the rest of IMAP such as folders, search and push, and those are the natural next steps.
+This is a Rust prototype email server, built to load test 100k concurrent connections on this machine configuration. It isn't a complete system ready to deploy: running it for real would still need TLS, authentication, mail that survives restarts, delivery to other providers, and the rest of IMAP such as folders, search and push.
