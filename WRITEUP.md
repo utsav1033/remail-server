@@ -1,117 +1,131 @@
-# remail-server: design notes
+# Prototyping an email server in Rust
 
-## 1. What it is
+**Assumptions.** One machine with 16 cores, 32 GB of memory, 100 GB of storage and a 2 Gbps network. An average email is about 100 KB, and 10% of emails carry an image of up to 5 MB. 100,000 users are connected at the same time. The goal is an email server that holds all of those connections at once, using an event-driven architecture.
 
-A minimal mail server in async Rust: **SMTP** to receive mail for local users and
-**IMAP** to read it (log in, select INBOX, list and fetch). The goal is to show the
-core of a Rust mail server, with a focus on what was asked in the interview: lots of
-concurrent IMAP connections, a mix of 100 KB mails and 5 MB images, and low memory
-per connection. Small mails live in RAM; big ones are streamed to disk in 64 KB chunks.
-Out of scope on purpose: TLS, SMTP AUTH, outbound delivery, SPF/DKIM/DMARC,
-flags/folders/SEARCH/IDLE, and durability (the disk is overflow space, not a database:
-mail does not survive a restart).
+**Core design decisions.**
 
-## 2. Architecture
+1. An idle connection costs a few KB instead of a dedicated thread. That saves a lot of memory and CPU.
+2. Every email is stored once, no matter how many people open it. No duplicates.
+3. Emails up to 128 KB stay in memory. Anything bigger lives on disk and moves in 64 KB pieces, so a big email is never loaded into memory whole.
+4. It's written in Rust, which gives C-level control over memory without a garbage collector, and catches whole classes of memory and threading bugs at compile time instead of at runtime.
 
+![where this server sits in email delivery](docs/images/simple.png)
+
+When someone sends you an email, their app hands it to their provider's mail server, which delivers it over SMTP to your mail server. Your server stores it in your mailbox, and your phone and laptop read it from there over IMAP. This prototype is the recipient's mail server: receiving, storing, and serving mail to apps.
+
+## 1. the starting point
+
+The main job of an email server is to receive mail through SMTP (Simple Mail Transfer Protocol) and let people read it through IMAP (Internet Message Access Protocol).
+
+The vanilla design gives every connected user a dedicated thread. When an email arrives, that thread reads the whole email into memory and then saves it to the mailbox. When someone opens an email, their thread loads the whole email into memory again and sends it. That's fine for a few hundred users, but it breaks under our load in two ways: threads stop scaling long before 100k connections, and memory grows with every email being received or read.
+
+We'll add the load in steps: first 100k concurrent connections, then bigger emails, then many users and devices sharing the same mail.
+
+## 2. 100k users stay connected
+
+Most of these connections are live, but very little happens on them. Email apps don't connect, check and leave; they stay connected all day and check in every so often. So at any moment almost all 100k connections are idle. Giving each one its own thread isn't feasible: 100k threads each reserve memory just to exist, and the machine spends more time switching between them than doing actual work.
+
+So instead of a thread per connection, we use an event-driven architecture. The OS watches all 100k connections and hands the server only the ones where something happened: a new connection, a command, room to send the next piece of a download. 16 worker threads, one per core, handle those and move on. An idle connection costs no CPU, because nothing runs for it until the OS says it's ready.
+
+Each waiting connection is just its saved state: who's logged in and where it left off. It sits in RAM until something happens, and it costs about 3 KB.
+
+**End to end:** say 100k apps are connected and, at the same moment, a phone checks for new mail, a laptop opens an email, and a new user logs in. The OS reports just those three connections as ready, three workers handle them in a fraction of a millisecond each and go back to waiting, while the other 99,997 connections sit as ~3 KB records using no CPU.
+
+## 3. emails get bigger
+
+Now that we have handled 100k connections, we see how bigger emails are handled. Given our constraint that 10% of emails are up to 5 MB, we split by size with a hard limit of 128 KB:
+
+- **emails up to 128 KB** are stored in RAM as soon as they arrive and stay there, whether or not anyone is connected. Opening one just sends it straight from memory.
+- **anything bigger** is streamed to disk in 64 KB pieces as it arrives, so an incoming email never takes more than about 128 KB of RAM. It stays on disk, and only comes into RAM 64 KB at a time while someone is actually downloading it, each piece streamed onto the pipe (the user's connection) and then dropped.
+
+The hard ceiling: at most 2,048 big downloads run at once, each holding one 64 KB piece, so all of them together never use more than 128 MB; extra downloads wait their turn.
+
+## 4. many users, many devices, one copy
+
+So far each of the 100k connections has been on its own. In real life they overlap: one person has their phone and laptop connected at the same time, and the same email lands in many inboxes, like a newsletter or a team announcement, and gets opened by lots of people.
+
+None of that creates copies. Each device is just another connection to the same mailbox, and an email is stored only once: every mailbox that received it, and everyone reading it, points to that one copy. So 10,000 people opening the same 5 MB attachment use 5 MB, not 50 GB.
+
+To stop all of this from clashing, each mailbox has its own lock. Many devices can read a mailbox at the same time, a new email locks it for an instant while it's added, and nobody holds the lock while an email is being downloaded, so a slow phone never holds up new mail. New mail shows up on every device the next time it checks in.
+
+## resource budget for 100k users
+
+**What the server keeps track of** (the data model):
+
+- **each email:** an id, its size, and a pointer to where its bytes are (RAM if 128 KB or less, disk if bigger). About 56 bytes plus the email itself.
+- **each mailbox:** the list of its emails and one lock. Every user's mailbox exists from startup.
+- **each connection:** its ~3 KB saved state.
+
+Now we fill up the machine one piece at a time.
+
+**Memory (32 GB):**
+
+| we add | it uses | running total |
+|---|---|---|
+| the server and 100k empty mailboxes | ~20 MB | ~0.02 GB |
+| 100k connected users (~3 KB each in the server, ~3-4 KB each in the OS for the socket) | ~0.65 GB | ~0.7 GB |
+| one 100 KB email per user, kept in RAM | ~10 GB | ~10.7 GB |
+| emails arriving right now (up to 1,024 senders × ~128 KB) | up to ~0.13 GB | ~10.8 GB |
+| big downloads in progress (up to 2,048 × 64 KB) | up to 0.13 GB | ~11 GB |
+
+That leaves about 21 GB free, which the OS uses on its own to cache popular images from disk and to buffer network traffic.
+
+**Disk (100 GB):** 10k users with a 5 MB image is ~50 GB. Small emails live in RAM, so that's all of it: ~50 GB used, ~50 GB free.
+
+**CPU (16 cores):** idle connections use none. On a 4-core test machine the server already pushed 2.4 to 4.3 GB of email per second, roughly 10× what the network can carry, so 16 cores are mostly idle.
+
+**Network (2 Gbps, about 250 MB/s):** this runs out first. 250 MB/s is about 2,500 small emails or 50 images per second. If 20k users open an email at the same moment (11.6 GB in total), the server alone gets through it in 3 to 4 seconds, but the network needs about 46 seconds.
+
+**Bottom line:** about 11 of 32 GB of memory and 50 of 100 GB of disk, CPU mostly idle, and the network is the real limit.
+
+## numbers
+
+**At 100k connected users, 10% of them with 5 MB images, this is the roofline:**
+
+- **memory:** about 11 GB of 32 GB
+- **disk:** about 50 GB of 100 GB
+- **CPU:** mostly idle; the server can serve 2.4 to 4.3 GB/s, far more than the network carries
+- **throughput:** capped by the network at about 250 MB/s, which is roughly 2,500 emails of 100 KB, or 50 images of 5 MB, per second
+- **latency:** 0.3 to 0.4 ms to open a 100 KB email and 6 to 8 ms for a 5 MB image; 50 to 90 ms when 1,000 requests arrive at once
+
+Measured on a 4-core test machine with up to 19,000 connections; the 100k figures are projected from those runs.
+
+## why Rust
+
+- **Tokio** is the Rust library that runs the event-driven part: it keeps the 100k waiting connections, gets told by the OS which ones have activity, and runs those on the 16 worker threads.
+- **predictable memory:** Rust knows exactly how big each connection's saved state is before the program even runs, which is how a waiting connection stays at ~3 KB.
+- **no garbage collector:** memory is freed the moment it's not needed, so there are no pauses. Go, for example, periodically scans all memory, which costs extra memory and pauses at 100k connections.
+- **safe sharing:** one email copy read by thousands of people can't be deleted or changed while someone is reading it. Rust checks this when the code is compiled; in C++ this is a classic source of crashes.
+- **no data corruption between threads:** code where two threads could change the same data at once doesn't compile.
+
+## the whole system
+
+![one path for every request](docs/images/full.png)
+
+1. **email in:** a sender opens a TCP connection and hands over the email using SMTP. Like every connection, it's accepted under the cap, waits as a ~3 KB record, and a worker picks it up when data arrives.
+2. **add:** the worker adds the email to each recipient's mailbox, stored once.
+3. **store:** emails up to 128 KB go to memory; bigger ones are written to disk in 64 KB pieces.
+4. **asks for mail:** a mail app, connected all along over IMAP, asks for new mail. Its waiting connection wakes up and goes to a worker.
+5. **look up:** the worker briefly locks that mailbox, finds the email and gets a pointer to the stored copy.
+6. **sent back:** the email goes back to the app (big ones 64 KB at a time), and the connection goes back to waiting.
+
+## trying it
+
+Full instructions are in the [GitHub README](https://github.com/utsav1033/remail-server). In short:
+
+```bash
+git clone https://github.com/utsav1033/remail-server
+cd remail-server
+docker compose up -d --build server
+docker compose run --rm bench
 ```
-            ┌────────────── tokio runtime (one worker thread per core) ──────────────┐
-SMTP :2525 ─┤ accept loop ─► task per connection ─► Spool ─► deliver(Body) ────┐   │
-            │                                                                   ▼   │
-            │   MailStore (trait): index in RAM, HashMap<user, RwLock<Mailbox>>     │
-            │   Body: ≤128 KB → RAM (Bytes) | >128 KB → spool file (64 KB chunks)   │
-            │                                                                   │   │
-IMAP :1143 ─┤ accept loop ─► task per connection ─► fetch() → Body.write_to ◄───┘   │
-            └────────────────────────────────────────────────────────────────────────┘
+
+To give every one of the 100k users their own emails (needs about 55 GB of free disk):
+
+```bash
+docker compose run --rm bench --imap 127.0.0.1:1143,127.0.0.2:1143 --connections 100000 --users 100000
 ```
 
-`net.rs` holds the shared plumbing: the accept loop and a line reader. `smtp/` and `imap/`
-each have a pure parser (unit-tested) and a session state machine. They are generic over
-the stream type, so tests run them over in-memory pipes. Storage sits behind
-`trait MailStore`; message bytes sit behind `Body`, so the protocol code doesn't know
-or care whether a message is in RAM or on disk.
+## bottom line
 
-## 3. Concurrency model
-
-- **One Tokio task per connection.** A task is a heap-allocated state machine (the IMAP
-  session future is **≤ 1 KB**, enforced by a test), not an OS thread with an MB-sized
-  stack. 100k connections means 100k small heap objects multiplexed over epoll by a
-  handful of threads.
-- **Locks: one `RwLock` per mailbox; none on the mailbox map.** Users are fixed at
-  startup, so the map is immutable and needs no lock. Different users never contend.
-  IMAP (reads) far outnumbers SMTP (writes), so readers of a mailbox share its lock. It's
-  `std::sync::RwLock`, because the critical sections only push to a Vec or copy pointers
-  and never `.await`. **The lock is never held while writing to a socket**, so a slow
-  client can't block delivery.
-- **Backpressure.** A `Semaphore` per protocol caps connections. A permit is taken
-  *before* `accept()`, so when the server is full it stops accepting and clients wait in
-  the kernel backlog. Every read has a timeout (SMTP 60 s; IMAP 30 min, per the RFC).
-  Lines and messages have size limits, so no client can make us buffer without bound.
-
-## 4. Memory choices
-
-- **Small mail in RAM, big mail on disk** (threshold configurable, default 128 KB). Receiving:
-  a message is collected in RAM until it passes 128 KB, then written to a spool file in
-  64 KB chunks, so **a message being received never holds more than ~128 KB of RAM**,
-  whether it's 200 KB or 10 MB. Sending: disk bodies go out in 64 KB chunks; at most
-  2,048 disk streams run at once (a fixed **128 MB budget**), and extra readers wait.
-- **Stored once, shared by reference.** RAM bodies are `Bytes`, disk bodies an
-  `Arc<file>`; delivering to N recipients or serving N readers copies a pointer, not
-  the message. RAM bodies are written straight from the shared buffer to the socket.
-- **Spool files are created already deleted** (`O_TMPFILE`): the kernel frees the
-  space when the last reference is dropped or the process exits. No cleanup code, and no
-  orphaned files after a crash.
-- **Idle IMAP connections are lean.** 256-byte read buffer; line and response buffers
-  freed after every command; no `BufWriter` (8 KB × 100k = 800 MB); no stream `split()`.
-
-## 5. Throughput, latency and memory: measured
-
-4-vCPU sandbox, load generator on the same machine (so these are conservative).
-1,000 users, 100 KB text each + a 5 MB image for 10%; 10% of connections fetch an image.
-
-| measure                                             | result                                 |
-|-----------------------------------------------------|----------------------------------------|
-| server memory per idle IMAP connection              | **2.5–3.1 KB**                         |
-| one user, idle server: login + select + fetch 100 KB | **0.3–0.4 ms**                        |
-| one user, idle server: fetch a 5 MB image from disk | **6–8 ms**                             |
-| under load (1,000 in flight): p50 / p99             | 50–90 ms / 0.6–1.5 s                   |
-| new connections (connect + LOGIN + SELECT + FETCH)  | 4,700–7,400 / s                        |
-| FETCH throughput: all in RAM / RAM+disk / all disk  | 4.3 / 2.8–3.6 / 2.4 GB/s               |
-| SMTP ingest                                         | 430–700 MB/s (~5,000 × 100 KB mails/s) |
-| RAM used to store 598 MB of mail (RAM+disk mode)    | 106 MB (images on disk)                |
-
-**Cost of chunking and parsing.** Streaming from disk costs ~3× the CPU per byte of
-streaming from RAM (~1 vs ~0.35 CPU-seconds per GB): one extra copy (page cache → our
-64 KB chunk) plus a hop to Tokio's blocking pool per chunk. RAM cost is fixed: 64 KB per
-active stream, capped at 128 MB. Parsing: profiling showed byte-by-byte line scanning was
-60% of ingest CPU; switching to SIMD `memchr` halved ingest instructions (132M → 66M per
-10 MB, ~6.6 instructions per byte). What remains is per-line async and timer overhead.
-
-**Projection for 100k on the 16 vCPU / 32 GB VM:** ~0.3 GB for connection state,
-~0.4 GB kernel socket state, ≤128 MB of disk-stream chunks, plus whatever mail is kept in
-RAM: **~1–1.5 GB** for 100k connections. Unique mail per user (90k × 100 KB + 10k × 5 MB)
-= 9 GB in RAM + 50 GB on disk: fits the VM (32 GB RAM, 100 GB disk).
-
-**Bottlenecks, in order:**
-1. **Network.** Loopback runs at GB/s; a real 2 Gbps NIC is 250 MB/s, i.e. ~2,500
-   × 100 KB fetches/s. On the VM the NIC saturates long before CPU or RAM.
-2. **Copying bytes** (RAM → socket, disk → chunk → socket). `sendfile` would remove a copy.
-3. **Kernel send buffers** for big fetches: each socket can queue up to `tcp_wmem` max
-   (4 MB). The 2,048-stream cap bounds ours; `SO_SNDBUF` tuning bounds the kernel's.
-4. Lock contention is unlikely: locks are per mailbox and held for nanoseconds.
-
-## 6. Next steps
-
-- **Durability:** named spool files + an on-disk index (Maildir or append-only log),
-  fsync on delivery, recovery on startup; flags persisted (then drop READ-ONLY).
-- **Zero-copy disk FETCH** with `sendfile`, and `io_uring` instead of the blocking pool.
-- **TLS (STARTTLS / implicit) via rustls, SMTP AUTH, hashed passwords** (argon2),
-  login rate-limiting.
-- **Outbound delivery** with a durable retry queue; SPF/DKIM/DMARC checks on inbound mail.
-- **More IMAP:** IDLE (push on delivery via a `tokio::sync::broadcast` per mailbox),
-  STORE/EXPUNGE, SEARCH, multiple folders, literals in commands.
-- **Even leaner idle connections:** wait with `readable()` and `try_read()` into a
-  per-thread buffer, so an idle connection holds *no* read buffer at all; `mimalloc`.
-- **Decoupled ingest:** SMTP hands finished messages over an `mpsc` channel to a writer
-  task (a natural point for disk batching and backpressure).
-- **Ops:** Prometheus metrics instead of `XSTATS`, graceful drain on shutdown, sharding
-  mailboxes across nodes.
+This prototype answers one question: can a single machine hold 100k connected users, with this mix of email sizes, without memory getting out of hand. A production mail server builds a lot on top of that core, like keeping mail safe across restarts, encryption and login security, delivery to other providers, and the rest of IMAP such as folders, search and push, and those are the natural next steps.

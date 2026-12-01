@@ -1,31 +1,50 @@
 # remail-server
 
-A small SMTP (receive) + IMAP (read) server in async Rust, built to show how a
-mail server can hold **100k concurrent IMAP connections in a few hundred MB**.
-It's a prototype: small mails in RAM and big ones spooled to disk in 64 KB chunks
-(not durable across restarts), a single INBOX per user, and a focused
-subset of the protocols. The design and the numbers are in [WRITEUP.md](WRITEUP.md).
+A prototype email server in Rust, built to answer one question: can a single machine keep 100,000 email users connected at the same time, where most emails are around 100 KB and 1 in 10 carries an image of up to 5 MB, without memory getting out of hand?
 
-```
-SMTP :2525 ──► smtp::session ──► MailStore (≤128 KB in RAM, bigger on disk) ──► imap::session ──► IMAP :1143
-```
+It receives mail over SMTP and serves it to mail apps over IMAP. Every connection is handled by an event-driven core (Tokio), so an idle connection costs about 3 KB instead of a thread. Each email is stored once no matter how many people open it, and anything over 128 KB lives on disk and moves in 64 KB pieces. At 100k users that comes to roughly 11 GB of memory and 50 GB of disk, with the network, not the server, as the limit.
 
-## Run
+The design, numbers and trade-offs are in [WRITEUP.md](WRITEUP.md).
+
+## Getting started
+
+You need Docker. Start the server:
 
 ```bash
-cargo run --release
+git clone https://github.com/utsav1033/remail-server
+cd remail-server
+docker compose up -d --build server
 ```
 
-This listens on SMTP `:2525` and IMAP `:1143`, with user `utsav` / `password` and domain `local`.
-Use a config file for more users and limits (all keys are optional):
+It listens on port 2525 for SMTP and 1143 for IMAP.
+
+## Load test
+
+The load tester needs no real data. It creates test accounts and sample emails (100 KB of text, plus a 5 MB image for 10% of users), delivers them over SMTP, opens the IMAP connections, downloads, keeps them idle, and prints memory per connection, throughput and latency.
+
+100k connections spread over 1,000 accounts:
 
 ```bash
-cargo run --release -- --config config/remail.toml
+docker compose run --rm bench
 ```
 
-## Try it
+100k connections where every user has their own emails (needs about 55 GB of free disk):
 
-Send a message with curl:
+```bash
+docker compose run --rm bench --imap 127.0.0.1:1143,127.0.0.2:1143 --connections 100000 --users 100000
+```
+
+20k downloads at the same moment:
+
+```bash
+docker compose run --rm bench --connections 20000 --users 20000 --ramp 20000
+```
+
+The tester connects through two local addresses because one address can only open about 64k connections to a single port. `docker compose run --rm bench --help` lists every option.
+
+## Send and read an email by hand
+
+Send one with curl:
 
 ```bash
 printf 'Subject: hello\r\n\r\nHi there.\r\n' > mail.txt
@@ -35,114 +54,30 @@ printf 'Subject: hello\r\n\r\nHi there.\r\n' > mail.txt
 curl smtp://localhost:2525 --mail-from me@example.com --mail-rcpt utsav@local -T mail.txt
 ```
 
-Read it back with curl (curl speaks IMAP too):
+Read it back:
 
 ```bash
 curl "imap://localhost:1143/INBOX;UID=1" -u utsav:password
 ```
 
-Or talk to the servers by hand (`nc localhost 2525` / `nc localhost 1143`):
+## Without Docker
 
-```text
-EHLO me                         a1 LOGIN utsav password
-MAIL FROM:<me@example.com>      a2 SELECT INBOX
-RCPT TO:<utsav@local>           a3 FETCH 1:* (FLAGS RFC822.SIZE)
-DATA                            a4 FETCH 1 BODY[]
-Subject: hi                     a5 UID FETCH 1:* (UID BODY.PEEK[HEADER])
-                                a6 LOGOUT
-body
-.
-QUIT
-```
-
-## Supported
-
-| SMTP (RFC 5321)                                     | IMAP (RFC 3501 subset)                                    |
-|-----------------------------------------------------|-----------------------------------------------------------|
-| HELO, EHLO (SIZE, 8BITMIME, PIPELINING)             | CAPABILITY, NOOP (announces new mail), LOGOUT             |
-| MAIL FROM (with `SIZE=`), RCPT TO, DATA             | LOGIN, SELECT / EXAMINE INBOX (read-only), LIST           |
-| RSET, NOOP, QUIT                                    | FETCH / UID FETCH: sets `n`, `n:m`, `n:*`, `a,b:c`        |
-| dot-unstuffing, size and recipient limits           | items FLAGS, UID, RFC822.SIZE, RFC822, BODY[], BODY.PEEK[], BODY[HEADER], RFC822.HEADER |
-
-Limits (all in config): max connections per protocol, max line length, max message
-size, max recipients, SMTP timeout, IMAP idle timeout (30 min, per the RFC).
-
-## Test
-
-```bash
-cargo test
-```
-
-```bash
-cargo clippy --all-targets -- -D warnings
-```
-
-The tests cover the store, both parsers, both session state machines (over in-memory
-pipes), and an end-to-end run with real sockets (SMTP in, IMAP out, including a 5 MB message).
-
-## Load test (100k connections)
-
-No real users or real mail are needed. `remail-bench` creates the whole load itself:
-
-1. **Data:** it generates dummy emails (100 KB of text; a 5 MB "image" for 10% of
-   users) and delivers them to the demo accounts `user0..userN` over real SMTP.
-2. **Connections:** one machine opens all N IMAP connections. A connection is just a
-   socket, and one Linux box can hold hundreds of thousands. Each one logs in, selects
-   INBOX, fetches its message (text or image), then stays open and idle, like a mail app.
-3. **Report:** connection rate, fetch throughput, latency (p50/p99), and server memory
-   per connection (read from the server via the `XSTATS` command).
-
-Run it with Docker (recommended on the benchmark VM):
-
-```bash
-docker compose up -d --build server
-```
-
-**Scenario A: 100k connections, 1,000 mailboxes** (memory per connection; ~600 MB of mail, ~1 min):
-
-```bash
-docker compose run --rm bench
-```
-
-**Scenario B: 100k connections, every user has their own mail** (9 GB of text in RAM +
-50 GB of images on disk; needs ~55 GB free disk, a few minutes to load):
-
-```bash
-docker compose run --rm bench --imap 127.0.0.1:1143,127.0.0.2:1143 --connections 100000 --users 100000
-```
-
-Other knobs: `--connections`, `--users`, `--text-kb`, `--image-mb`, `--image-percent`,
-`--ramp` (fetches in flight at once), `--hold-secs`. `remail-bench --help` lists them all.
-
-The compose file raises the open-file limit to 1M, sets the kernel listen backlog,
-and runs the bench in the server's network namespace. The bench connects to two
-loopback IPs, which gives it 2 × ~64k client ports, enough for 100k connections.
-Loopback has no network limit, so this measures the server itself. On a real 2 Gbps
-NIC, bandwidth (250 MB/s) becomes the limit first.
-
-Without Docker (needs `ulimit -n` above the connection count in both shells):
+Needs Rust 1.85 or newer. For load tests, raise the open-file limit first (`ulimit -n` above the number of connections) in both terminals.
 
 ```bash
 cargo run --release -- --config config/bench.toml
 ```
 
 ```bash
-cargo run --release --bin remail-bench -- --connections 100000 --imap 127.0.0.1:1143,127.0.0.2:1143
+cargo run --release --bin remail-bench -- --connections 10000
 ```
 
-## Layout
+Run the tests:
 
+```bash
+cargo test
 ```
-src/
-  main.rs            CLI: load config, start listeners, handle Ctrl-C / SIGTERM
-  lib.rs             Server (bind + run) and Shared (state shared by all connections)
-  config.rs          ports, users, limits (TOML)
-  net.rs             accept loop with a connection limit; line reader with length limit + timeout
-  stats.rs           /proc memory probes for XSTATS
-  store/             MailStore trait, mailbox index (one RwLock per mailbox),
-                     Body/Spool: RAM or disk bodies, 64 KB chunked streaming
-  smtp/              command parser + session state machine
-  imap/              command parser, sequence sets, session
-  bin/remail-bench.rs  load generator
-tests/end_to_end.rs  real sockets: SMTP in, IMAP out
-```
+
+## What's not here
+
+Mail isn't kept across restarts, and there's no encryption, login security, delivery to other providers, or folders, search and push. Those are what a production server builds on top of this core.
