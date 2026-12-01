@@ -17,7 +17,7 @@ The full design write-up is in [WRITEUP.md](WRITEUP.md).
 - **Size split at 128 KB.** Smaller bodies live in RAM. Bigger ones are streamed to an unnamed spool file on disk in 64 KB chunks while they arrive, and streamed back out in 64 KB chunks on fetch. Disk I/O runs on Tokio's blocking pool, and at most 2,048 disk streams run at once (a 128 MB ceiling on chunk buffers).
 - **Limits and timeouts.** 4 KB max command line, 10 MB max email, 100 recipients; idle timeouts of 60 s (SMTP) and 30 min (IMAP).
 
-**At 100k connections** (10% of users with a 5 MB image): about 11 GB of RAM and 50 GB of disk, CPU mostly idle, throughput capped by the 2 Gbps network at roughly 2,500 emails of 100 KB per second. Opening a 100 KB email takes 0.3 to 0.4 ms for a single user. Measured on a 4-core machine up to 19k connections; the 100k figures are projected.
+**At 100k connections** (10% of users with a 5 MB image): about 11 GB of RAM and 50 GB of disk, throughput capped by the 2 Gbps network at roughly 2,500 emails of 100 KB per second. Opening a 100 KB email takes 0.3 to 0.4 ms for a single user. CPU per email is about 0.5 ms to receive and parse a 100 KB email and 0.07 ms to send one, so full network load in both directions keeps about 2 of 16 cores busy. Measured on a 4-core machine up to 19k connections; the 100k figures are projected.
 
 **Protocol support (a subset).** SMTP: `HELO`/`EHLO` (SIZE, 8BITMIME, PIPELINING), `MAIL FROM`, `RCPT TO`, `DATA`, `RSET`, `NOOP`, `QUIT`. IMAP: `CAPABILITY`, `LOGIN`, `SELECT`/`EXAMINE` INBOX (read-only), `LIST`, `FETCH`/`UID FETCH` (FLAGS, UID, RFC822.SIZE, BODY[], BODY.PEEK[], BODY[HEADER]), `NOOP`, `LOGOUT`.
 

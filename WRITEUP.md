@@ -72,11 +72,21 @@ That leaves about 21 GB free, which the OS uses on its own to cache popular imag
 
 **Disk (100 GB):** 10k users with a 5 MB image is ~50 GB. Small emails live in RAM, so that's all of it: ~50 GB used, ~50 GB free.
 
-**CPU (16 cores):** idle connections use none. On a 4-core test machine the server already pushed 2.4 to 4.3 GB of email per second, roughly 10× what the network can carry, so 16 cores are mostly idle.
+**CPU (16 cores), per email:**
+
+| work | CPU per email |
+|---|---|
+| receive and parse a 100 KB email | ~0.5 ms |
+| receive a 5 MB image (written to disk) | ~30 ms |
+| send a 100 KB email (including login and lookup) | ~0.07 ms |
+| send a 5 MB image (read from disk in 64 KB pieces) | ~4 ms |
+| an idle connection | 0 |
+
+Receiving costs about 7× more per byte than sending. Incoming mail is parsed line by line, and a 100 KB email is about 1,300 lines, each paying a fixed overhead of a read call, a scan for the line ending, a copy and a timeout check (roughly 500 instructions per 80-byte line). Sending is one bulk copy. At full network speed in both directions (250 MB/s each way), receiving takes about 1.25 to 1.75 cores, sending 0.2 to 0.4, and 100k apps checking in once a minute about 0.1: roughly 2 of 16 cores busy. If receiving ever becomes the bottleneck, reading incoming mail in larger blocks instead of line by line is the obvious fix. These were measured on a 4-core machine with the load tester on the same box, so treat them as ±30%.
 
 **Network (2 Gbps, about 250 MB/s):** this runs out first. 250 MB/s is about 2,500 small emails or 50 images per second. If 20k users open an email at the same moment (11.6 GB in total), the server alone gets through it in 3 to 4 seconds, but the network needs about 46 seconds.
 
-**Bottom line:** about 11 of 32 GB of memory and 50 of 100 GB of disk, CPU mostly idle, and the network is the real limit.
+**Bottom line:** about 11 of 32 GB of memory and 50 of 100 GB of disk, about 2 of 16 cores, and the network is the real limit.
 
 ## numbers
 
@@ -84,7 +94,7 @@ That leaves about 21 GB free, which the OS uses on its own to cache popular imag
 
 - **memory:** about 11 GB of 32 GB
 - **disk:** about 50 GB of 100 GB
-- **CPU:** mostly idle; the server can serve 2.4 to 4.3 GB/s, far more than the network carries
+- **CPU:** about 2 of 16 cores at full network load in both directions; the server can serve 2.4 to 4.3 GB/s, far more than the network carries
 - **throughput:** capped by the network at about 250 MB/s, which is roughly 2,500 emails of 100 KB, or 50 images of 5 MB, per second
 - **latency:** 0.3 to 0.4 ms to open a 100 KB email and 6 to 8 ms for a 5 MB image; 50 to 90 ms when 1,000 requests arrive at once
 
