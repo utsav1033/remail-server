@@ -82,7 +82,19 @@ That leaves about 21 GB free, which the OS uses on its own to cache popular imag
 | send a 5 MB image (read from disk in 64 KB pieces) | ~4 ms |
 | an idle connection | 0 |
 
-Receiving costs about 7× more per byte than sending. Incoming mail is parsed line by line, and a 100 KB email is about 1,300 lines, each paying a fixed overhead of a read call, a scan for the line ending, a copy and a timeout check (roughly 500 instructions per 80-byte line). Sending is one bulk copy. At full network speed in both directions (250 MB/s each way), receiving takes about 1.25 to 1.75 cores, sending 0.2 to 0.4, and 100k apps checking in once a minute about 0.1: roughly 2 of 16 cores busy. If receiving ever becomes the bottleneck, reading incoming mail in larger blocks instead of line by line is the obvious fix. These were measured on a 4-core machine with the load tester on the same box, so treat them as ±30%.
+Receiving costs about 7× more per byte than sending. Incoming mail is parsed line by line, and a 100 KB email is about 1,300 lines, each paying a fixed overhead of a read call, a scan for the line ending, a copy and a timeout check (roughly 500 instructions per 80-byte line). Sending is one bulk copy. At full network speed in both directions (250 MB/s each way), receiving takes about 1.25 to 1.75 cores, sending 0.2 to 0.4, and 100k apps checking in once a minute about 0.1: roughly 2 of 16 cores busy. These were measured on a 4-core machine with the load tester on the same box, so treat them as ±30%.
+
+**Function call overhead (receive, parse, send), for one 100 KB email:**
+
+| step | CPU | where it goes |
+|---|---|---|
+| receive: per-line call overhead | ~0.22 ms | an async read call for each of the ~1,300 lines, setting up and dropping its timeout timer, reading the clock |
+| parse | ~0.18 ms | scanning each line for its ending, dot-unstuffing, the SMTP state machine |
+| copy | ~0.05 ms | each line copied once into the email buffer |
+| runtime and memory allocation | ~0.05 ms | scheduling the task, allocating buffers |
+| send | ~0.07 ms | about 27k instructions of our own code (connect, login, lookup); the rest is the kernel copying the bytes to the socket |
+
+Almost half of the cost of receiving is call overhead rather than real work, which makes reading incoming mail in large blocks instead of line by line the next optimization. The split comes from profiling the server while it received 10 MB of mail.
 
 **Network (2 Gbps, about 250 MB/s):** this runs out first. 250 MB/s is about 2,500 small emails or 50 images per second. If 20k users open an email at the same moment (11.6 GB in total), the server alone gets through it in 3 to 4 seconds, but the network needs about 46 seconds.
 
